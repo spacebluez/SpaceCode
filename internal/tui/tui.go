@@ -71,11 +71,11 @@ func New(providers []config.ProviderConfig, version, cwd string) *Model {
 	taStyles.Focused.CursorLine = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))  // 青色光标行
 	// 非聚焦态复用相同样式（避免失焦后看不见）
 	taStyles.Blurred = taStyles.Focused
-	// 游标样式：青色闪烁竖线
+	// 游标样式：青色块状游标（Windows/Linux 通用），不闪烁
 	taStyles.Cursor = textarea.CursorStyle{
 		Color: lipgloss.Color("6"),
-		Shape: tea.CursorBar, // I-Beam 竖线游标，清晰可见
-		Blink: true,
+		Shape: tea.CursorBlock, // 块状游标，兼容性最好
+		Blink: false,           // Windows 终端闪烁支持不一
 	}
 	ta.SetStyles(taStyles)
 

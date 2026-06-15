@@ -116,12 +116,19 @@ func (m *Model) viewStreaming() string {
 }
 
 // renderStatusBar 渲染底部状态栏：左 provider 名，右 model 名。
+// 使用暗色背景 + 亮色文字，Windows/Linux 通用。
 func renderStatusBar(p llm.Provider, width int) string {
 	if p == nil {
 		return ""
 	}
 	left := p.Name()
 	right := p.Model()
+
+	// 状态栏样式：暗底亮字，跨平台清晰可见
+	barStyle := lipgloss.NewStyle().
+		Background(lipgloss.Color("8")).  // 暗灰色背景
+		Foreground(lipgloss.Color("15")). // 亮白文字
+		Width(width)
 
 	leftLen := lipgloss.Width(left)
 	rightLen := lipgloss.Width(right)
@@ -130,7 +137,7 @@ func renderStatusBar(p llm.Provider, width int) string {
 		gap = 1
 	}
 
-	return left + lipgloss.NewStyle().Width(gap).Render(" ") + right
+	return barStyle.Render(left + lipgloss.NewStyle().Width(gap).Render(" ") + right)
 }
 
 // viewIdle 渲染空闲状态的动态区域。
