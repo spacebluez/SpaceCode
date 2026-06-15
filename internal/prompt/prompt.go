@@ -12,9 +12,10 @@ const SystemPrompt = `你是 SpaceCode，一个终端 AI 编程助手。你运�
 - 保持对话聚焦用户的实际需求，避免过度延伸。`
 
 // CatBanner 是启动时显示的 ASCII 猫图案。
-const CatBanner = `  /\_/\
- ( o.o )
-  > ^ <`
+const CatBanner = `    ╱|、
+   (˚ˎ 。7
+    |、˜〵
+    じしˍ,)ノ`
 
 // RenderBanner 组装启动横幅：猫咪 + 应用名与版本 + 当前工作目录 + 就绪提示行。
 func RenderBanner(version, cwd string) string {
