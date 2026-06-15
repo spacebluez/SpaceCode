@@ -1,0 +1,18 @@
+# SpaceCode 配置文件示例
+# 复制为 config.yaml 并填入真实密钥后使用：
+#   cp .spacecode/config.yaml.example .spacecode/config.yaml
+
+providers:
+  - name: Claude
+    protocol: anthropic
+    api_key: "sk-ant-..."          # 替换为你的 Anthropic API 密钥
+    model: claude-sonnet-4-6       # 使用的模型
+    thinking: true                  # 是否开启扩展思考（仅 anthropic 生效）
+
+  # 如需同时使用 OpenAI 协议，取消下方注释并填入密钥：
+  # - name: GPT
+  #   protocol: openai
+  #   api_key: "sk-..."            # 替换为你的 OpenAI API 密钥
+  #   model: gpt-5
+  #   # base_url: "https://your-custom-endpoint.com/v1"  # 可选自定义端点
+  #   # thinking: true  # openai 协议忽略此字段

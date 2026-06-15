@@ -1,0 +1,32 @@
+// Package conversation 维护单次会话内的多轮对话历史（user/assistant 交替）。
+package conversation
+
+import "spacecode/internal/llm"
+
+// Conversation 在进程内维护完整对话历史。
+// 不持久化，程序退出后历史丢弃。
+type Conversation struct {
+	messages []llm.Message
+}
+
+// AddUser 追加一条用户消息到历史。
+func (c *Conversation) AddUser(text string) {
+	c.messages = append(c.messages, llm.Message{Role: "user", Content: text})
+}
+
+// AddAssistant 追加一条助手消息到历史。
+func (c *Conversation) AddAssistant(text string) {
+	c.messages = append(c.messages, llm.Message{Role: "assistant", Content: text})
+}
+
+// Messages 返回对话历史的只读副本。
+func (c *Conversation) Messages() []llm.Message {
+	cp := make([]llm.Message, len(c.messages))
+	copy(cp, c.messages)
+	return cp
+}
+
+// Len 返回当前消息数量。
+func (c *Conversation) Len() int {
+	return len(c.messages)
+}
