@@ -49,14 +49,21 @@ type Model struct {
 	registry  *tool.Registry
 	conv      *conversation.Conversation
 
-	events    <-chan agent.Event // 当前 agent 事件 channel
-	curReply  strings.Builder    // 本轮 assistant 增量缓冲
-	curTool   *toolDisplay       // 当前执行中的工具（非空即渲染执行行）
-	turnStart time.Time          // 计时起点
-	width     int
-	height    int
-	ctx       context.Context
-	cancel    context.CancelFunc
+	events     <-chan agent.Event // 当前 agent 事件 channel
+	curReply   strings.Builder    // 本轮 assistant 增量缓冲
+	curTools   []toolDisplay      // 当前执行中的工具列表（支持并发批多行）
+	turnStart  time.Time          // 计时起点
+	width      int
+	height     int
+	ctx        context.Context
+	cancel     context.CancelFunc // 程序级取消（退出）
+	turnCancel context.CancelFunc // 本轮取消（不退出，回空闲）
+
+	// ch04 新增：Agent Loop 状态
+	mode     agent.Mode // 当前模式（ModeNormal / ModePlan），跨轮保持
+	iter     int        // 当前迭代轮次
+	usageIn  int64      // 会话累计输入 token
+	usageOut int64      // 会话累计输出 token
 
 	// 版本信息
 	version string
@@ -175,11 +182,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "ctrl+c":
+			if m.state == stateStreaming {
+				// 取消本轮，回空闲态，不退出程序
+				if m.turnCancel != nil {
+					m.turnCancel()
+				}
+				return m, waitForEvent(m.events) // 等 agent 收尾后关闭 channel
+			}
+			// 空闲态：退出程序
 			if m.cancel != nil {
 				m.cancel()
 			}
-			// 打印空行防止终端残留
 			return m, tea.Sequence(tea.Println(""), tea.Quit)
+		case "esc":
+			if m.state == stateStreaming {
+				if m.turnCancel != nil {
+					m.turnCancel()
+				}
+				return m, waitForEvent(m.events)
+			}
 		}
 	}
 
@@ -253,29 +274,54 @@ func (m *Model) handleSubmit() (tea.Model, tea.Cmd) {
 		return m, tea.Sequence(tea.Println(""), tea.Quit)
 	}
 
+	// 处理 /plan 命令：进入计划模式
+	if text == "/plan" {
+		m.mode = agent.ModePlan
+		m.textarea.Reset()
+		return m, tea.Println("── 已进入计划模式（仅只读工具）──")
+	}
+
+	// 处理 /do 命令：切回普通模式并立即按计划执行
+	if text == "/do" {
+		m.mode = agent.ModeNormal
+		m.conv.AddUser(prompt.ExecuteDirective)
+		m.textarea.Reset()
+		// 走与普通提交相同的流程
+		return m, m.startTurn(prompt.ExecuteDirective)
+	}
+
 	// 追加用户消息
 	m.conv.AddUser(text)
 
 	// 提交用户输入块到 scrollback
 	userBlock := "▸ " + text
 
-	// 发起 agent 单轮闭环
+	return m, m.startTurn(userBlock)
+}
+
+// startTurn 启动一轮 Agent Loop（共用逻辑：/do 和普通文本）。
+func (m *Model) startTurn(userBlock string) tea.Cmd {
+	// 创建本轮 ctx（派生自程序级 ctx）
 	m.ctx, m.cancel = context.WithCancel(context.Background())
+	turnCtx, turnCancel := context.WithCancel(m.ctx)
+	m.turnCancel = turnCancel
+
 	if m.registry != nil {
-		m.events = agent.New(m.provider, m.registry).Run(m.ctx, m.conv)
+		m.events = agent.New(m.provider, m.registry).Run(turnCtx, m.conv, m.mode)
 	} else {
 		// 无工具注册中心时，降级为纯文本流（兼容旧行为）
-		m.events = agentLegacyStream(m.ctx, m.provider, m.conv)
+		m.events = agentLegacyStream(turnCtx, m.provider, m.conv)
 	}
 	m.turnStart = time.Now()
 	m.curReply.Reset()
-	m.curTool = nil
+	m.curTools = nil
+	m.iter = 0
 
 	// 清空输入框
 	m.textarea.Reset()
 	m.state = stateStreaming
 
-	return m, tea.Batch(
+	return tea.Batch(
 		tea.Println(userBlock),
 		waitForEvent(m.events),
 		m.spinner.Tick,

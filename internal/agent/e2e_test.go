@@ -15,7 +15,7 @@ func TestE2EDeepSeekToolCall(t *testing.T) {
 	cfg := config.ProviderConfig{
 		Name: "DeepSeek", Protocol: "openai",
 		APIKey: "sk-79a8df678228440294e138262c068a6c",
-		Model: "deepseek-chat", BaseURL: "https://api.deepseek.com/v1",
+		Model:  "deepseek-chat", BaseURL: "https://api.deepseek.com/v1",
 	}
 
 	prov, err := llm.New(cfg)
@@ -34,7 +34,7 @@ func TestE2EDeepSeekToolCall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	stream := prov.Stream(ctx, msgs, reg.Definitions())
+	stream := prov.Stream(ctx, msgs, reg.Definitions(), "")
 
 	textCount := 0
 	toolCount := 0
@@ -67,7 +67,7 @@ func TestE2EAgentFullLoop(t *testing.T) {
 	cfg := config.ProviderConfig{
 		Name: "DeepSeek", Protocol: "openai",
 		APIKey: "sk-79a8df678228440294e138262c068a6c",
-		Model: "deepseek-chat", BaseURL: "https://api.deepseek.com/v1",
+		Model:  "deepseek-chat", BaseURL: "https://api.deepseek.com/v1",
 	}
 
 	prov, err := llm.New(cfg)
@@ -83,7 +83,7 @@ func TestE2EAgentFullLoop(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	events := agent.Run(ctx, conv)
+	events := agent.Run(ctx, conv, ModeNormal)
 
 	eventCount := 0
 	hasTool := false

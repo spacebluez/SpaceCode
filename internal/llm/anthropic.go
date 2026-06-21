@@ -22,9 +22,9 @@ func (p *anthropicProvider) Name() string { return p.cfg.Name }
 func (p *anthropicProvider) Model() string { return p.cfg.Model }
 
 // Stream 发起一轮流式对话。注入内置 system prompt 与 thinking 配置；
-// 思考增量内部丢弃；通过 channel 吐出文本增量/工具调用/结束/错误。
-// tools 注入工具定义（为空表示纯文本对话）。
-func (p *anthropicProvider) Stream(ctx context.Context, msgs []Message, tools []ToolDefinition) <-chan StreamEvent {
+// 思考增量内部丢弃；通过 channel 吐出文本增量/工具调用/用量/结束/错误。
+// tools 注入工具定义（为空表示纯文本对话）；systemSuffix 非空时拼接到 system prompt 之后。
+func (p *anthropicProvider) Stream(ctx context.Context, msgs []Message, tools []ToolDefinition, systemSuffix string) <-chan StreamEvent {
 	ch := make(chan StreamEvent)
 
 	go func() {
@@ -38,7 +38,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, msgs []Message, tools []
 			Model:     p.cfg.Model,
 			MaxTokens: int64(4096),
 			Messages:  messageParams,
-			System:    []anthropic.TextBlockParam{{Text: prompt.SystemPrompt}},
+			System:    []anthropic.TextBlockParam{{Text: effectiveSystem(systemSuffix)}},
 		}
 
 		// 注入工具定义
@@ -120,6 +120,14 @@ func (p *anthropicProvider) Stream(ctx context.Context, msgs []Message, tools []
 			}
 		}
 
+		// 上抛本轮 token 用量
+		if acc.Usage.InputTokens > 0 || acc.Usage.OutputTokens > 0 {
+			ch <- StreamEvent{Usage: &Usage{
+				InputTokens:  int64(acc.Usage.InputTokens),
+				OutputTokens: int64(acc.Usage.OutputTokens),
+			}}
+		}
+
 		// 正常结束
 		ch <- StreamEvent{Done: true}
 	}()
@@ -192,4 +200,13 @@ func toStringSlice(v any) []string {
 		}
 	}
 	return result
+}
+
+// effectiveSystem 根据 systemSuffix 拼接最终的 system prompt。
+// suffix 为空时返回内置 SystemPrompt；非空时拼接 "\n\n" + suffix。
+func effectiveSystem(suffix string) string {
+	if suffix == "" {
+		return prompt.SystemPrompt
+	}
+	return prompt.SystemPrompt + "\n\n" + suffix
 }

@@ -52,6 +52,28 @@ func (r *Registry) Definitions() []llm.ToolDefinition {
 	return defs
 }
 
+// ReadOnlyDefinitions 按注册顺序导出只读工具定义，供 Plan Mode 注入 LLM 请求。
+func (r *Registry) ReadOnlyDefinitions() []llm.ToolDefinition {
+	defs := make([]llm.ToolDefinition, 0, len(r.order))
+	for _, name := range r.order {
+		t := r.tools[name]
+		if t.ReadOnly() {
+			defs = append(defs, llm.ToolDefinition{
+				Name:        t.Name(),
+				Description: t.Description(),
+				InputSchema: t.Parameters(),
+			})
+		}
+	}
+	return defs
+}
+
+// IsReadOnly 判定工具是否只读。未知工具返回 false（按串行处理）。
+func (r *Registry) IsReadOnly(name string) bool {
+	t, ok := r.Get(name)
+	return ok && t.ReadOnly()
+}
+
 // NewDefaultRegistry 构造并注册 6 个默认工具：read_file、write_file、edit_file、bash、glob、grep。
 func NewDefaultRegistry() *Registry {
 	r := NewRegistry()

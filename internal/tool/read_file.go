@@ -19,6 +19,7 @@ func (t *readFileTool) Name() string { return "read_file" }
 func (t *readFileTool) Description() string {
 	return "读取指定文件的文本内容，返回带行号的内容。文件不存在或不可读时返回结构化错误。"
 }
+func (t *readFileTool) ReadOnly() bool { return true }
 
 func (t *readFileTool) Parameters() map[string]any {
 	return map[string]any{

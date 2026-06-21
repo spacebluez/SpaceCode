@@ -24,15 +24,15 @@ func (p *openaiProvider) Model() string { return p.cfg.Model }
 
 // Stream 发起一轮流式对话。注入内置 system prompt（通过首条 SystemMessage）；
 // thinking 字段忽略（OpenAI reasoning 不经 chat completions 返回正文）。
-// tools 注入工具定义（为空表示纯文本对话）。
-func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []ToolDefinition) <-chan StreamEvent {
+// tools 注入工具定义（为空表示纯文本对话）；systemSuffix 非空时拼接到 system prompt 之后。
+func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []ToolDefinition, systemSuffix string) <-chan StreamEvent {
 	ch := make(chan StreamEvent)
 
 	go func() {
 		defer close(ch)
 
 		// 构造消息列表：首条为 system prompt，后续为历史消息
-		chatMessages := toOpenAIMessages(msgs)
+		chatMessages := toOpenAIMessages(msgs, systemSuffix)
 
 		// 构造请求选项
 		var opts []option.RequestOption
@@ -43,8 +43,9 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []Too
 
 		// 构造请求参数
 		params := openai.ChatCompletionNewParams{
-			Model:    p.cfg.Model,
-			Messages: chatMessages,
+			Model:         p.cfg.Model,
+			Messages:      chatMessages,
+			StreamOptions: openai.ChatCompletionStreamOptionsParam{IncludeUsage: openai.Bool(true)},
 		}
 
 		// 注入工具定义
@@ -111,6 +112,14 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []Too
 			}
 		}
 
+		// 上抛本轮 token 用量
+		if acc.Usage.PromptTokens > 0 || acc.Usage.CompletionTokens > 0 {
+			ch <- StreamEvent{Usage: &Usage{
+				InputTokens:  int64(acc.Usage.PromptTokens),
+				OutputTokens: int64(acc.Usage.CompletionTokens),
+			}}
+		}
+
 		// 正常结束
 		ch <- StreamEvent{Done: true}
 	}()
@@ -120,10 +129,15 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []Too
 
 // toOpenAIMessages 将协议无关消息转换为 openai SDK 消息参数列表。
 // 支持 user/assistant/tool 三种角色，含工具调用与工具结果回灌。
-func toOpenAIMessages(msgs []Message) []openai.ChatCompletionMessageParamUnion {
+// systemSuffix 非空时拼接到内置 SystemPrompt 之后。
+func toOpenAIMessages(msgs []Message, systemSuffix string) []openai.ChatCompletionMessageParamUnion {
 	result := make([]openai.ChatCompletionMessageParamUnion, 0, len(msgs)+1)
-	// 首条为 system prompt
-	result = append(result, openai.SystemMessage(prompt.SystemPrompt))
+	// 首条为 system prompt（suffix 非空时拼接）
+	sysText := prompt.SystemPrompt
+	if systemSuffix != "" {
+		sysText = prompt.SystemPrompt + "\n\n" + systemSuffix
+	}
+	result = append(result, openai.SystemMessage(sysText))
 
 	for _, m := range msgs {
 		switch m.Role {

@@ -46,15 +46,23 @@ type Message struct {
 	ToolResults []ToolResult // 仅 tool：工具执行结果（一条消息可含多个）
 }
 
+// Usage 协议无关地承载一轮请求的 token 用量。
+type Usage struct {
+	InputTokens  int64 // 本轮请求输入（含完整历史）token 数
+	OutputTokens int64 // 本轮响应输出 token 数
+}
+
 // StreamEvent 是流式对话过程中产生的单个事件。
-// 四态语义：
+// 五态语义：
 //   - Text 非空：文本增量
 //   - ToolCalls 非空：本轮模型请求执行这些工具（Done 之前发出）
+//   - Usage 非空：本轮 token 用量（Done 之前一次性发出）
 //   - Done 为 true：本轮正常结束
 //   - Err 非空：出错（与 Done 互斥）
 type StreamEvent struct {
 	Text      string     // 文本增量
 	ToolCalls []ToolCall // 非空：本轮模型请求执行这些工具
+	Usage     *Usage     // 非空：本轮 token 用量（Done 之前一次性发出）
 	Done      bool       // 本轮正常结束
 	Err       error      // 出错（与 Done 互斥）
 }
@@ -67,9 +75,10 @@ type Provider interface {
 	// Model 返回当前使用的模型名（用于状态栏右侧）。
 	Model() string
 	// Stream 发起一轮流式对话。内部注入内置 system prompt 与 thinking 配置；
-	// 思考增量内部丢弃；通过 channel 吐出文本增量/工具调用/结束/错误。
+	// 思考增量内部丢弃；通过 channel 吐出文本增量/工具调用/用量/结束/错误。
 	// tools 注入工具定义（为空表示纯文本对话）；ctx 取消即终止流。
-	Stream(ctx context.Context, msgs []Message, tools []ToolDefinition) <-chan StreamEvent
+	// systemSuffix 非空时拼接到内置 system prompt 之后（Plan Mode 计划态约束）。
+	Stream(ctx context.Context, msgs []Message, tools []ToolDefinition, systemSuffix string) <-chan StreamEvent
 }
 
 // New 根据配置构造对应的 Provider 适配器。

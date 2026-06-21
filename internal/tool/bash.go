@@ -22,6 +22,7 @@ func (t *bashTool) Name() string { return "bash" }
 func (t *bashTool) Description() string {
 	return "执行 shell 命令，返回标准输出、标准错误和退出码。受超时约束。"
 }
+func (t *bashTool) ReadOnly() bool { return false }
 
 func (t *bashTool) Parameters() map[string]any {
 	return map[string]any{

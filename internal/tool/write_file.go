@@ -21,6 +21,7 @@ func (t *writeFileTool) Name() string { return "write_file" }
 func (t *writeFileTool) Description() string {
 	return "将内容写入文件（覆盖）。父目录不存在时自动创建。"
 }
+func (t *writeFileTool) ReadOnly() bool { return false }
 
 func (t *writeFileTool) Parameters() map[string]any {
 	return map[string]any{

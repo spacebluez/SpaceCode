@@ -23,6 +23,7 @@ func (t *globTool) Name() string { return "glob" }
 func (t *globTool) Description() string {
 	return "按 glob 模式查找匹配的文件路径。支持 ** 跨任意层级目录。"
 }
+func (t *globTool) ReadOnly() bool { return true }
 
 func (t *globTool) Parameters() map[string]any {
 	return map[string]any{

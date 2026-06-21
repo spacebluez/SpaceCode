@@ -22,6 +22,7 @@ func (t *editFileTool) Name() string { return "edit_file" }
 func (t *editFileTool) Description() string {
 	return "在文件中做唯一匹配替换。old_string 必须在文件中恰好出现一次，否则返回错误说明匹配次数。"
 }
+func (t *editFileTool) ReadOnly() bool { return false }
 
 func (t *editFileTool) Parameters() map[string]any {
 	return map[string]any{

@@ -20,6 +20,7 @@ type Tool interface {
 	Name() string               // 模型看到的工具名，如 "read_file"
 	Description() string        // 给模型的用途说明
 	Parameters() map[string]any // 手写 JSON Schema（type/properties/required）
+	ReadOnly() bool             // true=只读工具（可并发执行 & Plan Mode 放行）
 	Execute(ctx context.Context, args json.RawMessage) Result
 }
 

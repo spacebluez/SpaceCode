@@ -59,3 +59,32 @@ func TestConversation_EmptyMessages(t *testing.T) {
 		t.Log("Messages() 返回 nil 切片，这是可接受的")
 	}
 }
+
+func TestConversation_LastRole(t *testing.T) {
+	c := &Conversation{}
+
+	// 空历史
+	if got := c.LastRole(); got != "" {
+		t.Errorf("空历史 LastRole 应为 \"\"，实际 %q", got)
+	}
+
+	// 添加 user 后
+	c.AddUser("hello")
+	if got := c.LastRole(); got != llm.RoleUser {
+		t.Errorf("AddUser 后 LastRole 应为 %q，实际 %q", llm.RoleUser, got)
+	}
+
+	// 添加 assistant 后
+	c.AddAssistant("hi")
+	if got := c.LastRole(); got != llm.RoleAssistant {
+		t.Errorf("AddAssistant 后 LastRole 应为 %q，实际 %q", llm.RoleAssistant, got)
+	}
+
+	// 添加 tool results 后
+	c.AddToolResults([]llm.ToolResult{
+		{ToolCallID: "call_1", Content: "ok"},
+	})
+	if got := c.LastRole(); got != llm.RoleTool {
+		t.Errorf("AddToolResults 后 LastRole 应为 %q，实际 %q", llm.RoleTool, got)
+	}
+}

@@ -27,6 +27,7 @@ func (t *grepTool) Name() string { return "grep" }
 func (t *grepTool) Description() string {
 	return "在文件内容中搜索正则表达式匹配，返回 file:line:content 格式的命中列表。使用 RE2 正则语法。"
 }
+func (t *grepTool) ReadOnly() bool { return true }
 
 func (t *grepTool) Parameters() map[string]any {
 	return map[string]any{

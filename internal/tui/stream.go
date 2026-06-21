@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/spinner"
@@ -38,53 +39,44 @@ func (m *Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case streamMsg:
-		// 错误：提交错误块到 scrollback，回空闲
+		// Err：流错误 → 提交错误块到 scrollback，finishTurn
 		if msg.Err != nil {
 			errBlock := "✗ 错误: " + msg.Err.Error()
-			m.state = stateIdle
-			m.curTool = nil
-			if m.cancel != nil {
-				m.cancel()
-			}
+			m.finishTurn()
 			return m, tea.Sequence(
 				tea.Println(errBlock),
 				tea.Println(""),
 			)
 		}
 
-		// 工具调用开始
-		if msg.Tool != nil && msg.Tool.Phase == agent.PhaseStart {
-			// 若已有 preamble 文本，先提交到 scrollback
-			if m.curReply.Len() > 0 {
-				preamble := m.curReply.String()
-				m.curReply.Reset()
-				// preamble 作为普通文本提交（不渲染 markdown，保持简洁）
-				return m, tea.Sequence(
-					tea.Println(preamble),
-					waitForEvent(m.events),
-				)
-			}
-			// 记录当前工具
-			m.curTool = &toolDisplay{name: msg.Tool.Name, args: msg.Tool.Args}
+		// Tool 事件
+		if msg.Tool != nil {
+			return m.handleToolEvent(msg.Tool)
+		}
+
+		// Usage：累加累计 token 用量
+		if msg.Usage != nil {
+			m.usageIn += msg.Usage.Input
+			m.usageOut += msg.Usage.Output
 			return m, waitForEvent(m.events)
 		}
 
-		// 工具调用结束
-		if msg.Tool != nil && msg.Tool.Phase == agent.PhaseEnd {
-			toolLine := toolLine(msg.Tool.Name, msg.Tool.Args)
-			resultSummary := toolResultSummary(msg.Tool.Result, msg.Tool.IsError)
+		// Iter：记录当前轮次
+		if msg.Iter > 0 {
+			m.iter = msg.Iter
+			return m, waitForEvent(m.events)
+		}
 
-			m.curTool = nil
-
-			// 用 tea.Sequence 保证工具行 → 结果摘要顺序
+		// Notice：系统提示（灰色）
+		if msg.Notice != "" {
+			noticeLine := "  " + msg.Notice
 			return m, tea.Sequence(
-				tea.Println(toolLine),
-				tea.Println(resultSummary),
+				tea.Println(noticeLine),
 				waitForEvent(m.events),
 			)
 		}
 
-		// 本轮正常结束
+		// Done：Loop 完成
 		if msg.Done {
 			reply := m.curReply.String()
 			elapsed := time.Since(m.turnStart)
@@ -98,9 +90,7 @@ func (m *Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 			fullBlock := rendered + "\n" + elapsedLine
 
 			m.conv.AddAssistant(reply)
-			m.curReply.Reset()
-			m.curTool = nil
-			m.state = stateIdle
+			m.finishTurn()
 
 			return m, tea.Sequence(
 				tea.Println(fullBlock),
@@ -118,6 +108,51 @@ func (m *Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+// handleToolEvent 处理工具开始/结束事件，支持并发批多个工具行。
+func (m *Model) handleToolEvent(t *agent.ToolEvent) (tea.Model, tea.Cmd) {
+	if t.Phase == agent.PhaseStart {
+		// 首个工具前，若已有 preamble 文本，先提交到 scrollback
+		if len(m.curTools) == 0 && m.curReply.Len() > 0 {
+			preamble := m.curReply.String()
+			m.curReply.Reset()
+			return m, tea.Sequence(
+				tea.Println(preamble),
+				waitForEvent(m.events),
+			)
+		}
+		// 追加到执行中工具列表
+		m.curTools = append(m.curTools, toolDisplay{name: t.Name, args: t.Args})
+		return m, waitForEvent(m.events)
+	}
+
+	// PhaseEnd：从 curTools 中移除队首（由于 Start/End 都按调用序，弹首即对应）
+	if len(m.curTools) > 0 {
+		m.curTools = m.curTools[1:]
+	}
+
+	toolLine := toolLine(t.Name, t.Args)
+	resultSummary := toolResultSummary(t.Result, t.IsError)
+
+	return m, tea.Sequence(
+		tea.Println(toolLine),
+		tea.Println(resultSummary),
+		waitForEvent(m.events),
+	)
+}
+
+// finishTurn 清理本轮状态，回到 idle（保留跨轮保持的字段）。
+func (m *Model) finishTurn() {
+	m.curReply.Reset()
+	m.curTools = nil
+	m.events = nil
+	m.iter = 0
+	if m.turnCancel != nil {
+		m.turnCancel()
+		m.turnCancel = nil
+	}
+	m.state = stateIdle
 }
 
 // toolLine 构造 Claude Code 风格的单行工具调用展示：● name(args)。
@@ -199,11 +234,20 @@ func (m *Model) viewStreaming() string {
 	spinnerView := m.spinner.View()
 
 	// 进行中指示行
-	var statusLabel string
-	if m.curTool != nil {
-		statusLabel = fmt.Sprintf("%s %s(%s) 执行中… (%s)", spinnerView, m.curTool.name, m.curTool.args, elapsed.Round(time.Second))
+	var statusLines []string
+	if len(m.curTools) > 0 {
+		// 多个并发工具：逐行渲染 ● name(args) Running…
+		for _, ct := range m.curTools {
+			toolLabel := fmt.Sprintf("%s %s(%s) 执行中…", spinnerView, ct.name, ct.args)
+			statusLines = append(statusLines, toolLabel)
+		}
 	} else {
-		statusLabel = fmt.Sprintf("%s 正在思考… (%s)", spinnerView, elapsed.Round(time.Second))
+		iterSuffix := ""
+		if m.iter > 0 {
+			iterSuffix = fmt.Sprintf(" · 第 %d 轮", m.iter)
+		}
+		statusLines = append(statusLines,
+			fmt.Sprintf("%s 正在思考… (%s%s)", spinnerView, elapsed.Round(time.Second), iterSuffix))
 	}
 
 	// 当前回复（纯文本逐字）
@@ -216,12 +260,12 @@ func (m *Model) viewStreaming() string {
 		Width(m.width - 4).
 		Render("⏳ 等待回复中...")
 
-	// 状态栏
-	statusBar := renderStatusBar(m.provider, m.width)
+	// 状态栏（含模式 + 用量）
+	statusBar := renderStatusBar(m.provider, m.mode, m.usageIn, m.usageOut, m.width)
 
 	return lipgloss.JoinVertical(
 		lipgloss.Top,
-		statusLabel,
+		strings.Join(statusLines, "\n"),
 		"",
 		reply,
 		"",
@@ -235,7 +279,7 @@ func agentLegacyStream(ctx context.Context, prov llm.Provider, conv *conversatio
 	ch := make(chan agent.Event)
 	go func() {
 		defer close(ch)
-		stream := prov.Stream(ctx, conv.Messages(), nil)
+		stream := prov.Stream(ctx, conv.Messages(), nil, "")
 		for evt := range stream {
 			switch {
 			case evt.Err != nil:
@@ -252,13 +296,27 @@ func agentLegacyStream(ctx context.Context, prov llm.Provider, conv *conversatio
 	return ch
 }
 
-// renderStatusBar 渲染底部状态栏：左 provider 名，右 model 名。
-func renderStatusBar(p llm.Provider, width int) string {
+// renderStatusBar 渲染底部状态栏：左 provider 名（+ 模式标记），右 model 名 + 累计用量。
+func renderStatusBar(p llm.Provider, mode agent.Mode, usageIn, usageOut int64, width int) string {
 	if p == nil {
 		return ""
 	}
+
+	// 左侧：provider 名 + 模式标记
 	left := p.Name()
+	if mode == agent.ModePlan {
+		planBadge := lipgloss.NewStyle().
+			Background(lipgloss.Color("3")). // 黄色背景
+			Foreground(lipgloss.Color("0")). // 黑色文字
+			Render(" PLAN ")
+		left = left + " " + planBadge
+	}
+
+	// 右侧：model 名 + token 用量
 	right := p.Model()
+	if usageIn > 0 || usageOut > 0 {
+		right = right + fmt.Sprintf(" ↑%s ↓%s tok", compactNum(usageIn), compactNum(usageOut))
+	}
 
 	barStyle := lipgloss.NewStyle().
 		Background(lipgloss.Color("8")).  // 暗灰色背景
@@ -275,6 +333,17 @@ func renderStatusBar(p llm.Provider, width int) string {
 	return barStyle.Render(left + lipgloss.NewStyle().Width(gap).Render(" ") + right)
 }
 
+// compactNum 将数字转为紧凑格式（如 1.2k）。
+func compactNum(n int64) string {
+	if n < 1000 {
+		return fmt.Sprintf("%d", n)
+	}
+	if n < 1000000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1000)
+	}
+	return fmt.Sprintf("%.1fM", float64(n)/1000000)
+}
+
 // viewIdle 渲染空闲状态的动态区域。
 func (m *Model) viewIdle() string {
 	inputArea := lipgloss.NewStyle().
@@ -282,6 +351,6 @@ func (m *Model) viewIdle() string {
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("6")).
 		Render(m.textarea.View())
-	statusBar := renderStatusBar(m.provider, m.width)
+	statusBar := renderStatusBar(m.provider, m.mode, m.usageIn, m.usageOut, m.width)
 	return lipgloss.JoinVertical(lipgloss.Top, "", inputArea, statusBar)
 }
