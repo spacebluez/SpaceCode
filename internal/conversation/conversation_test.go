@@ -2,6 +2,8 @@ package conversation
 
 import (
 	"testing"
+
+	"spacecode/internal/llm"
 )
 
 func TestConversation_AddAndMessages(t *testing.T) {
@@ -38,10 +40,7 @@ func TestConversation_AddAndMessages(t *testing.T) {
 	}
 
 	// 验证返回的是副本（修改不影响内部）
-	msgs[0] = struct {
-		Role    string
-		Content string
-	}{Role: "x", Content: "y"}
+	msgs[0] = llm.Message{Role: "x", Content: "y"}
 
 	msgs2 := c.Messages()
 	if msgs2[0].Role != "user" || msgs2[0].Content != "你好" {

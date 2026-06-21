@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"io"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/bubbles/v2/list"
+	tea "charm.land/bubbletea/v2"
 
 	"spacecode/internal/config"
 	"spacecode/internal/llm"
@@ -23,9 +23,9 @@ func (i providerItem) FilterValue() string { return i.name + " " + i.model }
 // providerDelegate 是 list.ItemDelegate 的实现，渲染 provider 条目。
 type providerDelegate struct{}
 
-func (d providerDelegate) Height() int                                   { return 1 }
-func (d providerDelegate) Spacing() int                                  { return 0 }
-func (d providerDelegate) Update(_ tea.Msg, _ *list.Model) tea.Cmd       { return nil }
+func (d providerDelegate) Height() int                             { return 1 }
+func (d providerDelegate) Spacing() int                            { return 0 }
+func (d providerDelegate) Update(_ tea.Msg, _ *list.Model) tea.Cmd { return nil }
 func (d providerDelegate) Render(w io.Writer, m list.Model, index int, item list.Item) {
 	p := item.(providerItem)
 	display := fmt.Sprintf("%s  (%s)", p.name, p.model)

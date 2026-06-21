@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"spacecode/internal/config"
+	"spacecode/internal/tool"
 	"spacecode/internal/tui"
 )
 
@@ -26,8 +27,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	// 构造工具注册中心
+	reg := tool.NewDefaultRegistry()
+
 	// 启动 TUI
-	m := tui.New(cfg.Providers, version, cwd)
+	m := tui.New(cfg.Providers, version, cwd, reg)
 	if err := m.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "运行错误: %v\n", err)
 		os.Exit(1)

@@ -6,17 +6,19 @@ import (
 	"strings"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/bubbles/v2/list"
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
+	tea "charm.land/bubbletea/v2"
 	"charm.land/glamour/v2"
 	"charm.land/lipgloss/v2"
 
+	"spacecode/internal/agent"
 	"spacecode/internal/config"
 	"spacecode/internal/conversation"
 	"spacecode/internal/llm"
 	"spacecode/internal/prompt"
+	"spacecode/internal/tool"
 )
 
 // sessionState 表示当前 TUI 状态。
@@ -28,6 +30,12 @@ const (
 	stateStreaming                     // 等待/接收模型流（spinner+计时）
 )
 
+// toolDisplay 表示当前执行中的工具信息，非空时渲染执行指示。
+type toolDisplay struct {
+	name string
+	args string
+}
+
 // Model 是 bubbletea 应用的顶层模型。
 type Model struct {
 	state    sessionState
@@ -38,11 +46,13 @@ type Model struct {
 
 	providers []config.ProviderConfig
 	provider  llm.Provider
+	registry  *tool.Registry
 	conv      *conversation.Conversation
 
-	events    <-chan llm.StreamEvent // 当前流事件 channel
-	curReply  strings.Builder        // 本轮 assistant 增量缓冲
-	turnStart time.Time              // 计时起点
+	events    <-chan agent.Event // 当前 agent 事件 channel
+	curReply  strings.Builder    // 本轮 assistant 增量缓冲
+	curTool   *toolDisplay       // 当前执行中的工具（非空即渲染执行行）
+	turnStart time.Time          // 计时起点
 	width     int
 	height    int
 	ctx       context.Context
@@ -53,8 +63,8 @@ type Model struct {
 	cwd     string
 }
 
-// New 创建一个新的 TUI Model。
-func New(providers []config.ProviderConfig, version, cwd string) *Model {
+// New 创建一个新的 TUI Model。registry 提供工具注册中心（可为 nil，表示无工具能力）。
+func New(providers []config.ProviderConfig, version, cwd string, registry *tool.Registry) *Model {
 	// textarea 初始化：显式深色主题样式，确保在深色终端上清晰可见
 	ta := textarea.New()
 	ta.Prompt = "❯ "
@@ -93,6 +103,7 @@ func New(providers []config.ProviderConfig, version, cwd string) *Model {
 		spinner:   sp,
 		renderer:  r,
 		providers: providers,
+		registry:  registry,
 		conv:      &conversation.Conversation{},
 		version:   version,
 		cwd:       cwd,
@@ -157,7 +168,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textarea.SetWidth(msg.Width - 4) // 留边框空间
 		// 重建 renderer 以适应新宽度
 		r, _ := glamour.NewTermRenderer(
-			glamour.WithWordWrap(msg.Width-8),
+			glamour.WithWordWrap(msg.Width - 8),
 		)
 		m.renderer = r
 
@@ -248,11 +259,17 @@ func (m *Model) handleSubmit() (tea.Model, tea.Cmd) {
 	// 提交用户输入块到 scrollback
 	userBlock := "▸ " + text
 
-	// 发起流式请求
+	// 发起 agent 单轮闭环
 	m.ctx, m.cancel = context.WithCancel(context.Background())
-	m.events = m.provider.Stream(m.ctx, m.conv.Messages())
+	if m.registry != nil {
+		m.events = agent.New(m.provider, m.registry).Run(m.ctx, m.conv)
+	} else {
+		// 无工具注册中心时，降级为纯文本流（兼容旧行为）
+		m.events = agentLegacyStream(m.ctx, m.provider, m.conv)
+	}
 	m.turnStart = time.Now()
 	m.curReply.Reset()
+	m.curTool = nil
 
 	// 清空输入框
 	m.textarea.Reset()

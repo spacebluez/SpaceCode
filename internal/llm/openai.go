@@ -2,9 +2,12 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/param"
+	"github.com/openai/openai-go/v3/shared"
 
 	"spacecode/internal/config"
 	"spacecode/internal/prompt"
@@ -21,24 +24,15 @@ func (p *openaiProvider) Model() string { return p.cfg.Model }
 
 // Stream 发起一轮流式对话。注入内置 system prompt（通过首条 SystemMessage）；
 // thinking 字段忽略（OpenAI reasoning 不经 chat completions 返回正文）。
-func (p *openaiProvider) Stream(ctx context.Context, msgs []Message) <-chan StreamEvent {
+// tools 注入工具定义（为空表示纯文本对话）。
+func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []ToolDefinition) <-chan StreamEvent {
 	ch := make(chan StreamEvent)
 
 	go func() {
 		defer close(ch)
 
 		// 构造消息列表：首条为 system prompt，后续为历史消息
-		chatMessages := make([]openai.ChatCompletionMessageParamUnion, 0, len(msgs)+1)
-		chatMessages = append(chatMessages, openai.SystemMessage(prompt.SystemPrompt))
-
-		for _, m := range msgs {
-			switch m.Role {
-			case "user":
-				chatMessages = append(chatMessages, openai.UserMessage(m.Content))
-			case "assistant":
-				chatMessages = append(chatMessages, openai.AssistantMessage(m.Content))
-			}
-		}
+		chatMessages := toOpenAIMessages(msgs)
 
 		// 构造请求选项
 		var opts []option.RequestOption
@@ -47,13 +41,22 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message) <-chan Stre
 			opts = append(opts, option.WithBaseURL(p.cfg.BaseURL))
 		}
 
-		// 构造请求参数（注：openai SDK v3 thinking 需通过 reasoning_effort 设置，
-		// 但 plan 规定 thinking 仅 anthropic 生效，此处忽略）
-		client := openai.NewClient(opts...)
-		stream := client.Chat.Completions.NewStreaming(ctx, openai.ChatCompletionNewParams{
+		// 构造请求参数
+		params := openai.ChatCompletionNewParams{
 			Model:    p.cfg.Model,
 			Messages: chatMessages,
-		})
+		}
+
+		// 注入工具定义
+		if len(tools) > 0 {
+			params.Tools = toOpenAITools(tools)
+		}
+
+		client := openai.NewClient(opts...)
+		stream := client.Chat.Completions.NewStreaming(ctx, params)
+
+		// 用 SDK 累加器收集完整消息，用于流结束后提取工具调用
+		acc := openai.ChatCompletionAccumulator{}
 
 		// 遍历流事件
 		for stream.Next() {
@@ -65,6 +68,10 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message) <-chan Stre
 			}
 
 			chunk := stream.Current()
+
+			// 累加到 acc
+			acc.AddChunk(chunk)
+
 			if len(chunk.Choices) > 0 {
 				content := chunk.Choices[0].Delta.Content
 				if content != "" {
@@ -79,9 +86,96 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message) <-chan Stre
 			return
 		}
 
+		// 检查是否模型请求工具调用
+		hasToolCalls := len(acc.Choices) > 0 && len(acc.Choices[0].Message.ToolCalls) > 0
+		if hasToolCalls {
+			calls := make([]ToolCall, 0, len(acc.Choices[0].Message.ToolCalls))
+			for _, tc := range acc.Choices[0].Message.ToolCalls {
+				// ChatCompletionMessageToolCallUnion 的 Function 是直接字段
+				name := tc.Function.Name
+				args := tc.Function.Arguments
+				if name != "" {
+					// 空 arguments 归一为 {}（某些兼容端点可能给空串）
+					if args == "" {
+						args = "{}"
+					}
+					calls = append(calls, ToolCall{
+						ID:    tc.ID,
+						Name:  name,
+						Input: json.RawMessage(args),
+					})
+				}
+			}
+			if len(calls) > 0 {
+				ch <- StreamEvent{ToolCalls: calls}
+			}
+		}
+
 		// 正常结束
 		ch <- StreamEvent{Done: true}
 	}()
 
 	return ch
+}
+
+// toOpenAIMessages 将协议无关消息转换为 openai SDK 消息参数列表。
+// 支持 user/assistant/tool 三种角色，含工具调用与工具结果回灌。
+func toOpenAIMessages(msgs []Message) []openai.ChatCompletionMessageParamUnion {
+	result := make([]openai.ChatCompletionMessageParamUnion, 0, len(msgs)+1)
+	// 首条为 system prompt
+	result = append(result, openai.SystemMessage(prompt.SystemPrompt))
+
+	for _, m := range msgs {
+		switch m.Role {
+		case RoleUser:
+			result = append(result, openai.UserMessage(m.Content))
+		case RoleAssistant:
+			if len(m.ToolCalls) > 0 {
+				// 手工构造带工具调用的 assistant 消息
+				toolCallParams := make([]openai.ChatCompletionMessageToolCallUnionParam, 0, len(m.ToolCalls))
+				for _, tc := range m.ToolCalls {
+					param := openai.ChatCompletionMessageToolCallUnionParam{
+						OfFunction: &openai.ChatCompletionMessageFunctionToolCallParam{
+							ID: tc.ID,
+							Function: openai.ChatCompletionMessageFunctionToolCallFunctionParam{
+								Name:      tc.Name,
+								Arguments: string(tc.Input),
+							},
+						},
+					}
+					toolCallParams = append(toolCallParams, param)
+				}
+				asst := openai.ChatCompletionAssistantMessageParam{
+					ToolCalls: toolCallParams,
+				}
+				if m.Content != "" {
+					asst.Content.OfString = param.NewOpt(m.Content)
+				}
+				result = append(result, openai.ChatCompletionMessageParamUnion{OfAssistant: &asst})
+			} else {
+				result = append(result, openai.AssistantMessage(m.Content))
+			}
+		case RoleTool:
+			for _, tr := range m.ToolResults {
+				result = append(result, openai.ToolMessage(tr.Content, tr.ToolCallID))
+			}
+		}
+	}
+	return result
+}
+
+// toOpenAITools 将协议无关工具定义转换为 openai SDK 工具参数。
+func toOpenAITools(tools []ToolDefinition) []openai.ChatCompletionToolUnionParam {
+	result := make([]openai.ChatCompletionToolUnionParam, 0, len(tools))
+	for _, d := range tools {
+		tool := openai.ChatCompletionFunctionTool(
+			shared.FunctionDefinitionParam{
+				Name:        d.Name,
+				Description: openai.String(d.Description),
+				Parameters:  shared.FunctionParameters(d.InputSchema),
+			},
+		)
+		result = append(result, tool)
+	}
+	return result
 }

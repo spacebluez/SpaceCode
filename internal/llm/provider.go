@@ -4,24 +4,59 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"spacecode/internal/config"
 )
 
-// Message 表示一条对话消息，角色为 user 或 assistant。
+// 消息角色常量
+const (
+	RoleUser      = "user"
+	RoleAssistant = "assistant"
+	RoleTool      = "tool" // 携带工具执行结果的回合
+)
+
+// ToolCall 协议无关地承载模型发起的一次工具调用（流式拼接完成后）。
+type ToolCall struct {
+	ID    string          // provider 侧调用 id；回灌结果时配对
+	Name  string          // 工具名（注册中心按名查找）
+	Input json.RawMessage // 拼接完成的 JSON 参数
+}
+
+// ToolResult 协议无关地承载一次工具执行结果。
+type ToolResult struct {
+	ToolCallID string // 对应 ToolCall.ID
+	Content    string // 执行产出（成功内容或结构化错误文本）
+	IsError    bool   // 是否为错误结果
+}
+
+// ToolDefinition 注册中心导出的协议无关工具定义。
+type ToolDefinition struct {
+	Name        string         // 工具名称
+	Description string         // 给模型的用途说明
+	InputSchema map[string]any // 完整 JSON Schema 对象：type/properties/required
+}
+
+// Message 表示一条对话消息，角色为 user、assistant 或 tool。
 type Message struct {
-	Role    string // "user" | "assistant"
-	Content string
+	Role        string       // 角色：user | assistant | tool
+	Content     string       // 文本内容（assistant 可空，当 ToolCalls 非空时）
+	ToolCalls   []ToolCall   // 仅 assistant：本回合请求的工具调用
+	ToolResults []ToolResult // 仅 tool：工具执行结果（一条消息可含多个）
 }
 
 // StreamEvent 是流式对话过程中产生的单个事件。
-// Text、Done、Err 三者互斥：正常增量时 Text 非空；本轮结束时 Done 为 true；
-// 出错时 Err 非空。
+// 四态语义：
+//   - Text 非空：文本增量
+//   - ToolCalls 非空：本轮模型请求执行这些工具（Done 之前发出）
+//   - Done 为 true：本轮正常结束
+//   - Err 非空：出错（与 Done 互斥）
 type StreamEvent struct {
-	Text string // 文本增量
-	Done bool   // 本轮正常结束
-	Err  error  // 出错（与 Done 互斥）
+	Text      string     // 文本增量
+	ToolCalls []ToolCall // 非空：本轮模型请求执行这些工具
+	Done      bool       // 本轮正常结束
+	Err       error      // 出错（与 Done 互斥）
 }
 
 // Provider 是协议无关的 LLM 调用接口。
@@ -32,9 +67,9 @@ type Provider interface {
 	// Model 返回当前使用的模型名（用于状态栏右侧）。
 	Model() string
 	// Stream 发起一轮流式对话。内部注入内置 system prompt 与 thinking 配置；
-	// 思考增量内部丢弃；通过 channel 吐出文本增量/结束/错误。
-	// ctx 取消即终止流。
-	Stream(ctx context.Context, msgs []Message) <-chan StreamEvent
+	// 思考增量内部丢弃；通过 channel 吐出文本增量/工具调用/结束/错误。
+	// tools 注入工具定义（为空表示纯文本对话）；ctx 取消即终止流。
+	Stream(ctx context.Context, msgs []Message, tools []ToolDefinition) <-chan StreamEvent
 }
 
 // New 根据配置构造对应的 Provider 适配器。

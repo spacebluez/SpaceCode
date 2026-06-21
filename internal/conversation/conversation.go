@@ -26,6 +26,23 @@ func (c *Conversation) Messages() []llm.Message {
 	return cp
 }
 
+// AddAssistantWithToolCalls 追加一条带工具调用的助手消息。
+func (c *Conversation) AddAssistantWithToolCalls(text string, calls []llm.ToolCall) {
+	c.messages = append(c.messages, llm.Message{
+		Role:      llm.RoleAssistant,
+		Content:   text,
+		ToolCalls: calls,
+	})
+}
+
+// AddToolResults 追加一条工具结果消息。
+func (c *Conversation) AddToolResults(results []llm.ToolResult) {
+	c.messages = append(c.messages, llm.Message{
+		Role:        llm.RoleTool,
+		ToolResults: results,
+	})
+}
+
 // Len 返回当前消息数量。
 func (c *Conversation) Len() int {
 	return len(c.messages)
