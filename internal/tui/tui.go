@@ -307,7 +307,7 @@ func (m *Model) startTurn(userBlock string) tea.Cmd {
 	m.turnCancel = turnCancel
 
 	if m.registry != nil {
-		m.events = agent.New(m.provider, m.registry).Run(turnCtx, m.conv, m.mode)
+		m.events = agent.New(m.provider, m.registry, m.version).Run(turnCtx, m.conv, m.mode)
 	} else {
 		// 无工具注册中心时，降级为纯文本流（兼容旧行为）
 		m.events = agentLegacyStream(turnCtx, m.provider, m.conv)

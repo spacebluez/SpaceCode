@@ -7,7 +7,6 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 
 	"spacecode/internal/config"
-	"spacecode/internal/prompt"
 )
 
 // anthropicProvider 封装 anthropic-sdk-go，实现 Provider 接口。
@@ -21,33 +20,51 @@ func (p *anthropicProvider) Name() string { return p.cfg.Name }
 
 func (p *anthropicProvider) Model() string { return p.cfg.Model }
 
-// Stream 发起一轮流式对话。注入内置 system prompt 与 thinking 配置；
-// 思考增量内部丢弃；通过 channel 吐出文本增量/工具调用/用量/结束/错误。
-// tools 注入工具定义（为空表示纯文本对话）；systemSuffix 非空时拼接到 system prompt 之后。
-func (p *anthropicProvider) Stream(ctx context.Context, msgs []Message, tools []ToolDefinition, systemSuffix string) <-chan StreamEvent {
+// Stream 发起一轮流式对话。req 承载系统提示两段、对话历史、工具定义与 reminder。
+// 稳定块（Stable）打缓存断点，环境块（Environment）不打；reminder 织入末条 user 消息 content。
+func (p *anthropicProvider) Stream(ctx context.Context, req Request) <-chan StreamEvent {
 	ch := make(chan StreamEvent)
 
 	go func() {
 		defer close(ch)
 
 		// 构造消息参数
-		messageParams := toAnthropicMessages(msgs)
+		messageParams := toAnthropicMessages(req.Messages)
+
+		// 构造 System：Stable 带 cache_control 断点，Environment 不带
+		var systemBlocks []anthropic.TextBlockParam
+		if req.System.Stable != "" {
+			systemBlocks = append(systemBlocks, anthropic.TextBlockParam{
+				Text:         req.System.Stable,
+				CacheControl: anthropic.NewCacheControlEphemeralParam(),
+			})
+		}
+		if req.System.Environment != "" {
+			systemBlocks = append(systemBlocks, anthropic.TextBlockParam{
+				Text: req.System.Environment,
+			})
+		}
+
+		// Reminder 织入：追加到末条 user 消息的 content 块
+		if req.Reminder != "" {
+			messageParams = appendReminderAnthropic(messageParams, req.Reminder)
+		}
 
 		// 构造请求参数
 		params := anthropic.MessageNewParams{
 			Model:     p.cfg.Model,
 			MaxTokens: int64(4096),
 			Messages:  messageParams,
-			System:    []anthropic.TextBlockParam{{Text: effectiveSystem(systemSuffix)}},
+			System:    systemBlocks,
 		}
 
 		// 注入工具定义
-		if len(tools) > 0 {
-			params.Tools = toAnthropicTools(tools)
+		if len(req.Tools) > 0 {
+			params.Tools = toAnthropicTools(req.Tools)
 		}
 
-		// 开启扩展思考（仅纯文本/首次请求；续答不启用，避免 thinking signature 问题）
-		if p.cfg.Thinking {
+		// 开启扩展思考（仅首次请求，续答不启用，避免 thinking signature 问题）
+		if p.cfg.Thinking && !assistantUsedTools(req.Messages) {
 			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(4096)
 		}
 
@@ -120,11 +137,13 @@ func (p *anthropicProvider) Stream(ctx context.Context, msgs []Message, tools []
 			}
 		}
 
-		// 上抛本轮 token 用量
+		// 上抛本轮 token 用量（含缓存写/读）
 		if acc.Usage.InputTokens > 0 || acc.Usage.OutputTokens > 0 {
 			ch <- StreamEvent{Usage: &Usage{
 				InputTokens:  int64(acc.Usage.InputTokens),
 				OutputTokens: int64(acc.Usage.OutputTokens),
+				CacheWrite:   acc.Usage.CacheCreationInputTokens,
+				CacheRead:    acc.Usage.CacheReadInputTokens,
 			}}
 		}
 
@@ -133,6 +152,26 @@ func (p *anthropicProvider) Stream(ctx context.Context, msgs []Message, tools []
 	}()
 
 	return ch
+}
+
+// appendReminderAnthropic 将 reminder 追加到最后一条消息的 content 块。
+// 末条为 user 时安全追加（仍是合法 user 消息）；
+// 末条为 assistant 时新起一条 user 消息。
+func appendReminderAnthropic(msgs []anthropic.MessageParam, reminder string) []anthropic.MessageParam {
+	if len(msgs) == 0 {
+		// 历史为空：新建一条 user 消息承载 reminder
+		return append(msgs, anthropic.NewUserMessage(anthropic.NewTextBlock(reminder)))
+	}
+
+	// 末条是 user 消息：追加文本块到 content
+	if msgs[len(msgs)-1].Role == anthropic.MessageParamRoleUser {
+		msgs[len(msgs)-1].Content = append(msgs[len(msgs)-1].Content, anthropic.NewTextBlock(reminder))
+		return msgs
+	}
+
+	// 末条是 assistant 消息：新起一条 user 消息
+	msgs = append(msgs, anthropic.NewUserMessage(anthropic.NewTextBlock(reminder)))
+	return msgs
 }
 
 // toAnthropicMessages 将协议无关消息转换为 anthropic SDK 消息参数列表。
@@ -202,11 +241,13 @@ func toStringSlice(v any) []string {
 	return result
 }
 
-// effectiveSystem 根据 systemSuffix 拼接最终的 system prompt。
-// suffix 为空时返回内置 SystemPrompt；非空时拼接 "\n\n" + suffix。
-func effectiveSystem(suffix string) string {
-	if suffix == "" {
-		return prompt.SystemPrompt
+// assistantUsedTools 检查消息历史中是否已有 assistant 回合发出了工具调用。
+// 有则返回 true（表示已不是首轮，续答不应启用 thinking）。
+func assistantUsedTools(msgs []Message) bool {
+	for _, m := range msgs {
+		if m.Role == RoleAssistant && len(m.ToolCalls) > 0 {
+			return true
+		}
 	}
-	return prompt.SystemPrompt + "\n\n" + suffix
+	return false
 }

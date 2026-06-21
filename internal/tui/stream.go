@@ -279,7 +279,11 @@ func agentLegacyStream(ctx context.Context, prov llm.Provider, conv *conversatio
 	ch := make(chan agent.Event)
 	go func() {
 		defer close(ch)
-		stream := prov.Stream(ctx, conv.Messages(), nil, "")
+		req := llm.Request{
+			Messages: conv.Messages(),
+			System:   llm.System{},
+		}
+		stream := prov.Stream(ctx, req)
 		for evt := range stream {
 			switch {
 			case evt.Err != nil:

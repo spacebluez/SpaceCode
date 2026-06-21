@@ -34,7 +34,12 @@ func TestE2EDeepSeekToolCall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	stream := prov.Stream(ctx, msgs, reg.Definitions(), "")
+	req := llm.Request{
+		Messages: msgs,
+		Tools:    reg.Definitions(),
+		System:   llm.System{},
+	}
+	stream := prov.Stream(ctx, req)
 
 	textCount := 0
 	toolCount := 0
@@ -76,7 +81,7 @@ func TestE2EAgentFullLoop(t *testing.T) {
 	}
 
 	reg := tool.NewDefaultRegistry()
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("请用 read_file 工具读取 docs/tool_doc/spec.md 的前3行，然后告诉我文件标题是什么。")
 

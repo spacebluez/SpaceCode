@@ -10,6 +10,21 @@ import (
 	"spacecode/internal/config"
 )
 
+// System 承载系统提示的两段内容。
+// Stable 为可缓存的稳定系统提示（工具定义 + 稳定模块），Environment 为不缓存的环境信息段。
+type System struct {
+	Stable      string // 可缓存：装配好的稳定系统提示
+	Environment string // 不缓存：环境信息段
+}
+
+// Request 承载一轮 Stream 调用的全部入参。
+type Request struct {
+	Messages []Message        // 持久对话历史（不含本轮 reminder）
+	Tools    []ToolDefinition // 本轮工具集（普通=全量 / 规划=只读）
+	System   System           // 稳定系统提示 + 环境段
+	Reminder string           // 本轮 system-reminder 内容（已含标签；空=不注入）
+}
+
 // 消息角色常量
 const (
 	RoleUser      = "user"
@@ -50,6 +65,8 @@ type Message struct {
 type Usage struct {
 	InputTokens  int64 // 本轮请求输入（含完整历史）token 数
 	OutputTokens int64 // 本轮响应输出 token 数
+	CacheWrite   int64 // Anthropic: cache_creation_input_tokens；OpenAI: 恒 0（自动缓存无写计数）
+	CacheRead    int64 // Anthropic: cache_read_input_tokens；OpenAI: prompt_tokens_details.cached_tokens
 }
 
 // StreamEvent 是流式对话过程中产生的单个事件。
@@ -68,17 +85,15 @@ type StreamEvent struct {
 }
 
 // Provider 是协议无关的 LLM 调用接口。
-// 实现者负责注入 system prompt、处理 thinking 配置、迭代 SDK 流。
+// 实现者负责装配协议请求、分离缓存/消息通道、解析用量、注入 reminder。
 type Provider interface {
 	// Name 返回 provider 的可读名称（用于状态栏左侧）。
 	Name() string
 	// Model 返回当前使用的模型名（用于状态栏右侧）。
 	Model() string
-	// Stream 发起一轮流式对话。内部注入内置 system prompt 与 thinking 配置；
-	// 思考增量内部丢弃；通过 channel 吐出文本增量/工具调用/用量/结束/错误。
-	// tools 注入工具定义（为空表示纯文本对话）；ctx 取消即终止流。
-	// systemSuffix 非空时拼接到内置 system prompt 之后（Plan Mode 计划态约束）。
-	Stream(ctx context.Context, msgs []Message, tools []ToolDefinition, systemSuffix string) <-chan StreamEvent
+	// Stream 发起一轮流式对话。req 承载全部入参：对话历史、工具定义、系统提示两段、reminder。
+	// ctx 取消即终止流。
+	Stream(ctx context.Context, req Request) <-chan StreamEvent
 }
 
 // New 根据配置构造对应的 Provider 适配器。

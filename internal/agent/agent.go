@@ -23,10 +23,12 @@ const (
 	PhaseEnd                // 工具执行完毕
 )
 
-// Usage 一轮请求的 token 用量（透传 llm.Usage 的语义）。
+// Usage 一轮请求的 token 用量（透传 llm.Usage 的语义，含缓存字段）。
 type Usage struct {
-	Input  int64 // 本轮请求输入 token 数
-	Output int64 // 本轮响应输出 token 数
+	Input      int64 // 本轮请求输入 token 数
+	Output     int64 // 本轮响应输出 token 数
+	CacheWrite int64 // 缓存写入 token 数（Anthropic: cache_creation_input_tokens）
+	CacheRead  int64 // 缓存读取 token 数（Anthropic: cache_read_input_tokens）
 }
 
 // Mode 区分普通模式与计划模式。
@@ -39,8 +41,9 @@ const (
 
 // 迭代、停止常量（内置，不可配）。
 const (
-	maxIterations = 25 // 迭代上限兜底（F2）
-	maxUnknownRun = 3  // 连续「整轮只产生未知工具调用」的迭代数上限（F2）
+	maxIterations        = 25 // 迭代上限兜底（F2）
+	maxUnknownRun        = 3  // 连续「整轮只产生未知工具调用」的迭代数上限（F2）
+	planReminderInterval = 4  // 规划模式提醒的完整版注入间隔轮数
 )
 
 // 停止/收尾提示文案——既作为 Event{Notice} 推给 UI，也作为 ensureAssistantTail 写入历史的兜底文本。
@@ -75,30 +78,32 @@ type Event struct {
 type Agent struct {
 	provider llm.Provider
 	registry *tool.Registry
+	version  string // 应用版本（供环境段）
 }
 
 // New 创建一个 Agent。
-func New(p llm.Provider, r *tool.Registry) *Agent {
-	return &Agent{provider: p, registry: r}
+func New(p llm.Provider, r *tool.Registry, version string) *Agent {
+	return &Agent{provider: p, registry: r, version: version}
 }
 
-// Run 执行 Agent 循环，返回事件 channel；mode 决定工具集与系统后缀。
+// Run 执行 Agent 循环，返回事件 channel；mode 决定工具集与 remind 策略。
 func (a *Agent) Run(ctx context.Context, conv *conversation.Conversation, mode Mode) <-chan Event {
 	ch := make(chan Event)
 
 	go func() {
 		defer close(ch)
 
-		// 按 mode 取工具集与系统后缀
+		// 采集环境信息 + 装配稳定系统提示（所有模式一致）
+		env := prompt.GatherEnvironment(a.version, a.provider.Model())
+		sys := prompt.BuildSystemPrompt()
+
+		// 按 mode 取工具集
 		var defs []llm.ToolDefinition
-		var suffix string
 		switch mode {
 		case ModePlan:
 			defs = a.registry.ReadOnlyDefinitions()
-			suffix = prompt.PlanModeReminder
 		case ModeNormal:
 			defs = a.registry.Definitions()
-			suffix = ""
 		}
 
 		unknownRun := 0
@@ -110,8 +115,15 @@ func (a *Agent) Run(ctx context.Context, conv *conversation.Conversation, mode M
 				return
 			}
 
+			// 计算本轮 reminder（仅规划模式注入）
+			reminder := ""
+			if mode == ModePlan {
+				full := iter == 1 || (iter-1)%planReminderInterval == 0
+				reminder = prompt.PlanReminder(full)
+			}
+
 			// 请求本轮
-			text, calls, usage, ok := streamOnce(ctx, a.provider, conv.Messages(), defs, suffix, ch)
+			text, calls, usage, ok := streamOnce(ctx, a.provider, conv.Messages(), sys, env.Render(), defs, reminder, ch)
 			if !ok {
 				if ctx.Err() != nil {
 					// 用户取消
@@ -123,9 +135,14 @@ func (a *Agent) Run(ctx context.Context, conv *conversation.Conversation, mode M
 				return
 			}
 
-			// 上抛用量（F8）
+			// 上抛用量（含缓存字段）
 			if usage != nil {
-				emit(ctx, ch, Event{Usage: &Usage{Input: usage.InputTokens, Output: usage.OutputTokens}})
+				emit(ctx, ch, Event{Usage: &Usage{
+					Input:      usage.InputTokens,
+					Output:     usage.OutputTokens,
+					CacheWrite: usage.CacheWrite,
+					CacheRead:  usage.CacheRead,
+				}})
 			}
 
 			// 无工具调用 → 自然完成（F2-1）
@@ -180,11 +197,19 @@ func streamOnce(
 	ctx context.Context,
 	prov llm.Provider,
 	msgs []llm.Message,
+	sys string,
+	envText string,
 	defs []llm.ToolDefinition,
-	suffix string,
+	reminder string,
 	ch chan<- Event,
 ) (text string, calls []llm.ToolCall, usage *llm.Usage, ok bool) {
-	stream := prov.Stream(ctx, msgs, defs, suffix)
+	req := llm.Request{
+		Messages: msgs,
+		Tools:    defs,
+		System:   llm.System{Stable: sys, Environment: envText},
+		Reminder: reminder,
+	}
+	stream := prov.Stream(ctx, req)
 
 	for evt := range stream {
 		switch {

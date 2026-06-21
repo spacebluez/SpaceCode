@@ -10,7 +10,6 @@ import (
 	"github.com/openai/openai-go/v3/shared"
 
 	"spacecode/internal/config"
-	"spacecode/internal/prompt"
 )
 
 // openaiProvider 封装 openai-go/v3，实现 Provider 接口。
@@ -22,17 +21,17 @@ func (p *openaiProvider) Name() string { return p.cfg.Name }
 
 func (p *openaiProvider) Model() string { return p.cfg.Model }
 
-// Stream 发起一轮流式对话。注入内置 system prompt（通过首条 SystemMessage）；
-// thinking 字段忽略（OpenAI reasoning 不经 chat completions 返回正文）。
-// tools 注入工具定义（为空表示纯文本对话）；systemSuffix 非空时拼接到 system prompt 之后。
-func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []ToolDefinition, systemSuffix string) <-chan StreamEvent {
+// Stream 发起一轮流式对话。req 承载系统提示两段、对话历史、工具定义与 reminder。
+// Stable + Environment 拼为单条 system 消息（Stable 在前让前缀缓存命中）；
+// reminder 追加为尾部 user 消息。
+func (p *openaiProvider) Stream(ctx context.Context, req Request) <-chan StreamEvent {
 	ch := make(chan StreamEvent)
 
 	go func() {
 		defer close(ch)
 
-		// 构造消息列表：首条为 system prompt，后续为历史消息
-		chatMessages := toOpenAIMessages(msgs, systemSuffix)
+		// 构造消息列表：首条为 system（Stable + Environment），后续为历史消息
+		chatMessages := toOpenAIMessages(req)
 
 		// 构造请求选项
 		var opts []option.RequestOption
@@ -49,8 +48,8 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []Too
 		}
 
 		// 注入工具定义
-		if len(tools) > 0 {
-			params.Tools = toOpenAITools(tools)
+		if len(req.Tools) > 0 {
+			params.Tools = toOpenAITools(req.Tools)
 		}
 
 		client := openai.NewClient(opts...)
@@ -112,11 +111,13 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []Too
 			}
 		}
 
-		// 上抛本轮 token 用量
+		// 上抛本轮 token 用量（含缓存读，缓存写恒 0）
 		if acc.Usage.PromptTokens > 0 || acc.Usage.CompletionTokens > 0 {
 			ch <- StreamEvent{Usage: &Usage{
 				InputTokens:  int64(acc.Usage.PromptTokens),
 				OutputTokens: int64(acc.Usage.CompletionTokens),
+				CacheWrite:   0,
+				CacheRead:    acc.Usage.PromptTokensDetails.CachedTokens,
 			}}
 		}
 
@@ -128,18 +129,25 @@ func (p *openaiProvider) Stream(ctx context.Context, msgs []Message, tools []Too
 }
 
 // toOpenAIMessages 将协议无关消息转换为 openai SDK 消息参数列表。
-// 支持 user/assistant/tool 三种角色，含工具调用与工具结果回灌。
-// systemSuffix 非空时拼接到内置 SystemPrompt 之后。
-func toOpenAIMessages(msgs []Message, systemSuffix string) []openai.ChatCompletionMessageParamUnion {
-	result := make([]openai.ChatCompletionMessageParamUnion, 0, len(msgs)+1)
-	// 首条为 system prompt（suffix 非空时拼接）
-	sysText := prompt.SystemPrompt
-	if systemSuffix != "" {
-		sysText = prompt.SystemPrompt + "\n\n" + systemSuffix
-	}
-	result = append(result, openai.SystemMessage(sysText))
+// 首条为 system 消息（Stable + Environment 拼接），随后为历史消息；
+// req.Reminder 非空时追加尾部 user 消息。
+func toOpenAIMessages(req Request) []openai.ChatCompletionMessageParamUnion {
+	result := make([]openai.ChatCompletionMessageParamUnion, 0, len(req.Messages)+2)
 
-	for _, m := range msgs {
+	// 首条为 system 消息：Stable + Environment（Stable 在前让前缀缓存命中）
+	sysText := req.System.Stable
+	if req.System.Environment != "" {
+		if sysText != "" {
+			sysText += "\n\n" + req.System.Environment
+		} else {
+			sysText = req.System.Environment
+		}
+	}
+	if sysText != "" {
+		result = append(result, openai.SystemMessage(sysText))
+	}
+
+	for _, m := range req.Messages {
 		switch m.Role {
 		case RoleUser:
 			result = append(result, openai.UserMessage(m.Content))
@@ -175,6 +183,12 @@ func toOpenAIMessages(msgs []Message, systemSuffix string) []openai.ChatCompleti
 			}
 		}
 	}
+
+	// Reminder 追加为尾部 user 消息
+	if req.Reminder != "" {
+		result = append(result, openai.UserMessage(req.Reminder))
+	}
+
 	return result
 }
 

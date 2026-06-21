@@ -20,7 +20,7 @@ type bashTool struct{}
 
 func (t *bashTool) Name() string { return "bash" }
 func (t *bashTool) Description() string {
-	return "执行 shell 命令，返回标准输出、标准错误和退出码。受超时约束。"
+	return "执行 shell 命令，返回标准输出、标准错误和退出码。受超时约束。读文件、找文件、搜内容请优先用 read_file/glob/grep，不要用 bash 拼凑。"
 }
 func (t *bashTool) ReadOnly() bool { return false }
 

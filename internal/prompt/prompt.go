@@ -1,29 +1,38 @@
-// Package prompt 提供内置 system prompt 与启动横幅。
+// Package prompt 提供模块化 system prompt 装配、环境采集、补充消息构造与启动横幅。
 package prompt
 
-import "fmt"
-
-// SystemPrompt 是每次对话请求中注入的内置 system prompt。
-const SystemPrompt = `你是 SpaceCode，一个终端 AI 编程助手。你运行在用户的终端中，能帮助用户完成各类编程与文本任务。
-
-你可以使用工具来读取文件、写入文件、编辑文件、执行命令、查找文件和搜索代码内容。当需要获取信息或执行操作时，请主动调用相应的工具。拿到工具执行结果后，基于结果给出简洁明确的答复。
-
-持续使用工具多步推进任务，直到任务完成后给出最终简洁答复——不要每步都停下来等用户确认。
-
-## 行为准则
-- 用简洁清晰的中文回复。
-- 如果用户问了编程相关问题，优先给出可直接运行的代码。
-- 需要读取文件内容或执行命令时，使用工具获取信息后再作答。
-- 保持对话聚焦用户的实际需求，避免过度延伸。`
-
-// PlanModeReminder：Plan Mode 系统提示后缀，拼接到 SystemPrompt 之后。
-const PlanModeReminder = "You are currently in PLAN MODE. You may use ONLY the read-only tools " +
-	"(read_file, glob, grep) to investigate the codebase. You must NOT write files, edit files, " +
-	"or run shell commands. Produce a clear, step-by-step plan for the task, then stop and wait for " +
-	"the user to approve it with /do before doing any work."
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
 
 // ExecuteDirective：/do 注入的用户消息——指示模型按上文已确认的计划开始执行，可使用全部工具。
 const ExecuteDirective = "请按上面的计划开始执行。"
+
+// AssembleSystem 将模块按优先级升序排序，跳过 Content 为空的模块，以 "\n\n" 连接。
+// 输入模块顺序不影响输出，输出仅由优先级和内容决定（N1 确定性）。
+func AssembleSystem(mods []Module) string {
+	// 排序副本，不修改输入切片
+	sorted := make([]Module, len(mods))
+	copy(sorted, mods)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Priority < sorted[j].Priority })
+
+	var parts []string
+	for _, m := range sorted {
+		if m.Content != "" {
+			parts = append(parts, m.Content)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// BuildSystemPrompt 装配完整的稳定系统提示：固定模块 + 可选空槽。
+// 可选模块 Content 为空则自动跳过，不留多余空行。
+func BuildSystemPrompt() string {
+	all := append(FixedModules(), OptionalModules()...)
+	return AssembleSystem(all)
+}
 
 // CatBanner 是启动时显示的 ASCII 猫图案。
 const CatBanner = `    ╱|、

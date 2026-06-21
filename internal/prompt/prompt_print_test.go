@@ -25,10 +25,11 @@ func TestRenderBanner(t *testing.T) {
 }
 
 func TestSystemPromptNotEmpty(t *testing.T) {
-	if SystemPrompt == "" {
-		t.Error("SystemPrompt 不应为空")
+	result := BuildSystemPrompt()
+	if result == "" {
+		t.Error("BuildSystemPrompt 不应为空")
 	}
-	fmt.Println("SystemPrompt length:", len(SystemPrompt))
+	fmt.Println("BuildSystemPrompt length:", len(result))
 }
 
 func TestCatBannerNotEmpty(t *testing.T) {

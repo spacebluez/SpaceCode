@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,17 +20,15 @@ type fakeProvider struct {
 	script [][]llm.StreamEvent // 第 N 次 Stream 调用返回第 N 条脚本
 	calls  int                 // 已调用次数
 
-	// 记录最近一次 Stream 收到的参数，供断言
-	lastTools  []llm.ToolDefinition
-	lastSuffix string
+	// 记录最近一次 Stream 收到的 Request，供断言
+	lastReq llm.Request
 }
 
 func (p *fakeProvider) Name() string  { return p.name }
 func (p *fakeProvider) Model() string { return p.model }
 
-func (p *fakeProvider) Stream(ctx context.Context, msgs []llm.Message, tools []llm.ToolDefinition, systemSuffix string) <-chan llm.StreamEvent {
-	p.lastTools = tools
-	p.lastSuffix = systemSuffix
+func (p *fakeProvider) Stream(ctx context.Context, req llm.Request) <-chan llm.StreamEvent {
+	p.lastReq = req
 
 	ch := make(chan llm.StreamEvent)
 	go func() {
@@ -149,7 +148,7 @@ func TestAgent_MultiTurnRealWork(t *testing.T) {
 		makeScript([]string{"Done: got ", "hello"}, nil, &llm.Usage{InputTokens: 100, OutputTokens: 50}),
 	}}
 
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("read and answer")
 
@@ -256,7 +255,7 @@ func TestAgent_MaxIterations(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("keep going")
 
@@ -306,7 +305,7 @@ func TestAgent_UnknownTools(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
@@ -351,7 +350,7 @@ func TestAgent_UnknownToolsReset(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
@@ -402,7 +401,7 @@ func TestAgent_BatchedConcurrency(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
@@ -487,7 +486,7 @@ func TestAgent_CancelHistoryConsistency(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
@@ -531,7 +530,8 @@ func TestAgent_CancelHistoryConsistency(t *testing.T) {
 		makeScript([]string{"recovered"}, nil, nil),
 	}
 	prov2 := &fakeProvider{name: "test2", model: "test2", script: script2}
-	agent2 := New(prov2, reg)
+	agent2 := New(prov2, reg, "test")
+	// IMPORTANT: change the agent but reuse the same conv to test history consistency
 
 	ctx2 := context.Background()
 	evCh2 := agent2.Run(ctx2, conv, ModeNormal)
@@ -549,14 +549,16 @@ func TestAgent_CancelHistoryConsistency(t *testing.T) {
 	if !hasDone {
 		t.Error("取消后再对话应正常完成")
 	}
+
+	// Verify that agent2 received proper System messages (ch05 feature)
+	if prov2.lastReq.System.Stable == "" {
+		t.Error("Request.System.Stable 不应为空（系统提示已模块化装配）")
+	}
 }
 
 // ─── 场景 F：Plan 工具集（AC13）───
 
 func TestAgent_PlanMode(t *testing.T) {
-	reg := tool.NewRegistry()
-	reg.Register(&echoTool{}) // echo 是只读吗？不，echoTool 没有 ReadOnly
-
 	// 用默认 registry（read/glob/grep 只读，write/edit/bash 不是）
 	fullReg := tool.NewDefaultRegistry()
 
@@ -564,7 +566,7 @@ func TestAgent_PlanMode(t *testing.T) {
 		makeScript([]string{"planning..."}, nil, nil),
 	}}
 
-	agent := New(prov, fullReg)
+	agent := New(prov, fullReg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("plan something")
 
@@ -575,13 +577,13 @@ func TestAgent_PlanMode(t *testing.T) {
 	}
 
 	// 断言 fake 收到的 tools 仅只读
-	for _, def := range prov.lastTools {
+	for _, def := range prov.lastReq.Tools {
 		if def.Name == "write_file" || def.Name == "edit_file" || def.Name == "bash" {
 			t.Errorf("Plan Mode 不应包含 %s", def.Name)
 		}
 	}
 	hasRead := false
-	for _, def := range prov.lastTools {
+	for _, def := range prov.lastReq.Tools {
 		if def.Name == "read_file" || def.Name == "glob" || def.Name == "grep" {
 			hasRead = true
 		}
@@ -590,9 +592,221 @@ func TestAgent_PlanMode(t *testing.T) {
 		t.Error("Plan Mode 应包含只读工具")
 	}
 
-	// 断言 suffix 设置了 PlanModeReminder
-	if prov.lastSuffix == "" {
-		t.Error("Plan Mode 应设置 systemSuffix")
+	// 断言 System.Stable 非空（ch05：系统提示已模块化装配）
+	if prov.lastReq.System.Stable == "" {
+		t.Error("Plan Mode 下 System.Stable 不应为空")
+	}
+}
+
+// ─── ch05 新增：规划模式 reminder 按轮次注入（AC9/F7）───
+
+func TestAgent_PlanModeReminderIter1Full(t *testing.T) {
+	fullReg := tool.NewDefaultRegistry()
+
+	// 只运行 1 轮（无工具调用直接完成）→ iter=1 的 reminder 应为完整版
+	script := [][]llm.StreamEvent{
+		makeScript([]string{"plan done"}, nil, nil),
+	}
+
+	prov := &fakeProvider{name: "test", model: "test", script: script}
+	agent := New(prov, fullReg, "test")
+	conv := &conversation.Conversation{}
+	conv.AddUser("plan this")
+
+	ctx := context.Background()
+	evCh := agent.Run(ctx, conv, ModePlan)
+	for range evCh {
+	}
+
+	// iter=1（唯一一轮）应注入完整提醒
+	if prov.lastReq.Reminder == "" {
+		t.Error("Plan Mode 应注入 Reminder")
+	}
+	if !strings.Contains(prov.lastReq.Reminder, "<system-reminder>") {
+		t.Error("Reminder 应包含 system-reminder 标签")
+	}
+	if !strings.Contains(prov.lastReq.Reminder, "PLAN MODE") {
+		t.Errorf("首轮 reminder 应包含 PLAN MODE 文本，实际: %q", prov.lastReq.Reminder)
+	}
+}
+
+// ─── ch05 新增：多轮 reminder 证明 iter1 完整 / 后续精简 ───
+// 由于 fakeProvider 只记录最后一轮的 req，这里通过两轮脚本验证：
+// 第一轮有 tool call 触发 iter2，第二轮（iter2）为精简版。
+
+func TestAgent_PlanModeReminderIterationRhythm(t *testing.T) {
+	fullReg := tool.NewDefaultRegistry()
+
+	// 第一轮返回工具调用（模拟需要多步调研），第二轮纯文本完成
+	readCall := []llm.ToolCall{{
+		ID: "r1", Name: "read_file", Input: json.RawMessage(`{"path":"/tmp/x"}`),
+	}}
+
+	script := [][]llm.StreamEvent{
+		makeScript(nil, readCall, nil),
+		makeScript([]string{"final plan"}, nil, nil),
+	}
+
+	prov := &fakeProvider{name: "test", model: "test", script: script}
+	agent := New(prov, fullReg, "test")
+	conv := &conversation.Conversation{}
+	conv.AddUser("plan multi-step")
+
+	ctx := context.Background()
+	for range agent.Run(ctx, conv, ModePlan) {
+	}
+
+	// iter=2, (2-1)%4=1≠0 → 精简版
+	if prov.lastReq.Reminder == "" {
+		t.Error("Plan Mode iter2 也应注入 Reminder")
+	}
+	// 精简版不应包含完整长文本中的特征句子
+	if strings.Contains(prov.lastReq.Reminder, "Produce a clear, step-by-step plan") {
+		t.Error("iter2 的 reminder 应为精简版，不应包含完整版长文本")
+	}
+}
+
+// ─── ch05 新增：reminder 不写入 conv 持久历史（N3）───
+
+func TestAgent_ReminderNotInConversation(t *testing.T) {
+	fullReg := tool.NewDefaultRegistry()
+
+	script := [][]llm.StreamEvent{
+		makeScript([]string{"plan output"}, nil, nil),
+	}
+
+	prov := &fakeProvider{name: "test", model: "test", script: script}
+	agent := New(prov, fullReg, "test")
+	conv := &conversation.Conversation{}
+	conv.AddUser("plan something")
+
+	ctx := context.Background()
+	evCh := agent.Run(ctx, conv, ModePlan)
+	for range evCh {
+	}
+
+	// 验证 conv.Messages() 不包含 reminder 文本
+	for _, m := range conv.Messages() {
+		if strings.Contains(m.Content, "<system-reminder>") {
+			t.Error("持久对话历史不应包含 reminder 文本")
+		}
+		if strings.Contains(m.Content, "PLAN MODE") {
+			t.Error("持久对话历史不应包含 Plan Mode 提醒文本")
+		}
+	}
+}
+
+// ─── ch05 新增：System.Stable 普通/规划一致（F7/N1）───
+
+func TestAgent_SystemStableSameInBothModes(t *testing.T) {
+	fullReg := tool.NewDefaultRegistry()
+
+	script := [][]llm.StreamEvent{
+		makeScript([]string{"done"}, nil, nil),
+	}
+
+	// 普通模式
+	prov1 := &fakeProvider{name: "test", model: "test", script: script}
+	agent1 := New(prov1, fullReg, "test")
+	conv1 := &conversation.Conversation{}
+	conv1.AddUser("hello")
+	ctx := context.Background()
+	for range agent1.Run(ctx, conv1, ModeNormal) {
+	}
+	stableNormal := prov1.lastReq.System.Stable
+
+	// 规划模式
+	prov2 := &fakeProvider{name: "test", model: "test", script: script}
+	agent2 := New(prov2, fullReg, "test")
+	conv2 := &conversation.Conversation{}
+	conv2.AddUser("plan this")
+	for range agent2.Run(ctx, conv2, ModePlan) {
+	}
+	stablePlan := prov2.lastReq.System.Stable
+
+	if stableNormal != stablePlan {
+		t.Error("普通模式与规划模式的 System.Stable 应一致（规划提醒已移出系统通道）")
+	}
+	if stableNormal == "" {
+		t.Error("System.Stable 不应为空")
+	}
+}
+
+// ─── ch05 新增：System.Environment 非空（F2）───
+
+func TestAgent_SystemEnvironmentNotEmpty(t *testing.T) {
+	fullReg := tool.NewDefaultRegistry()
+
+	script := [][]llm.StreamEvent{
+		makeScript([]string{"ok"}, nil, nil),
+	}
+
+	prov := &fakeProvider{name: "test", model: "test-model", script: script}
+	agent := New(prov, fullReg, "1.0.0")
+	conv := &conversation.Conversation{}
+	conv.AddUser("hello")
+
+	ctx := context.Background()
+	for range agent.Run(ctx, conv, ModeNormal) {
+	}
+
+	env := prov.lastReq.System.Environment
+	if env == "" {
+		t.Error("System.Environment 不应为空")
+	}
+	// 环境段应包含关键字段
+	if !strings.Contains(env, "平台:") {
+		t.Error("Environment 应包含平台信息")
+	}
+	if !strings.Contains(env, "日期:") {
+		t.Error("Environment 应包含日期信息")
+	}
+	if !strings.Contains(env, "版本: 1.0.0") {
+		t.Error("Environment 应包含版本信息")
+	}
+	if !strings.Contains(env, "模型: test-model") {
+		t.Error("Environment 应包含模型信息")
+	}
+}
+
+// ─── ch05 新增：缓存用量透传（F4）───
+
+func TestAgent_CacheUsageTransmission(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(&echoTool{})
+
+	prov := &fakeProvider{name: "test", model: "test", script: [][]llm.StreamEvent{
+		makeScript([]string{"done"}, nil, &llm.Usage{
+			InputTokens: 100, OutputTokens: 50,
+			CacheWrite: 200, CacheRead: 180,
+		}),
+	}}
+
+	agent := New(prov, reg, "test")
+	conv := &conversation.Conversation{}
+	conv.AddUser("hello")
+
+	ctx := context.Background()
+	evCh := agent.Run(ctx, conv, ModeNormal)
+	var got []Event
+	for evt := range evCh {
+		got = append(got, evt)
+	}
+
+	var usageEvent *Usage
+	for _, evt := range got {
+		if evt.Usage != nil {
+			usageEvent = evt.Usage
+		}
+	}
+	if usageEvent == nil {
+		t.Fatal("应有 Usage 事件")
+	}
+	if usageEvent.CacheWrite != 200 {
+		t.Errorf("CacheWrite 应为 200，实际 %d", usageEvent.CacheWrite)
+	}
+	if usageEvent.CacheRead != 180 {
+		t.Errorf("CacheRead 应为 180，实际 %d", usageEvent.CacheRead)
 	}
 }
 
@@ -610,7 +824,7 @@ func TestAgent_EventTypes(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
@@ -739,7 +953,7 @@ func TestAgent_ConcurrentExecutionNoRace(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
@@ -758,11 +972,11 @@ func TestAgent_StreamError(t *testing.T) {
 	errSentinel := &testError{msg: "stream broke"}
 
 	script := [][]llm.StreamEvent{
-		{llm.StreamEvent{Err: errSentinel}},
+		{{Err: errSentinel}},
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
@@ -808,7 +1022,7 @@ func TestAgent_IterationOrderInScrollback(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg)
+	agent := New(prov, reg, "test")
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
