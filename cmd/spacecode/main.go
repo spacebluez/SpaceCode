@@ -3,10 +3,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 
 	"spacecode/internal/config"
+	"spacecode/internal/mcp"
 	"spacecode/internal/permission"
 	"spacecode/internal/tool"
 	"spacecode/internal/tui"
@@ -30,6 +32,14 @@ func main() {
 
 	// 构造工具注册中心
 	reg := tool.NewDefaultRegistry()
+
+	// 加载 MCP server 配置并注册远端工具
+	mcpCfg, _ := mcp.LoadConfig(cwd)
+	mgr := mcp.NewManager(context.Background(), mcpCfg, version)
+	defer mgr.Close()
+	for _, t := range mgr.Tools() {
+		reg.Register(t)
+	}
 
 	// 构造权限引擎（项目根即 cwd）
 	eng, err := permission.NewEngine(cwd)
