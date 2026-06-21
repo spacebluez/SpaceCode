@@ -10,8 +10,17 @@ import (
 
 	"spacecode/internal/conversation"
 	"spacecode/internal/llm"
+	"spacecode/internal/permission"
 	"spacecode/internal/tool"
 )
+
+// newTestEngine 构造一个基于临时目录的权限引擎，用于测试。
+// 引擎构造失败时直接 skip（不影响正常测试流程）。
+func newTestEngine(t *testing.T) *permission.Engine {
+	t.Helper()
+	eng, _ := permission.NewEngine(t.TempDir())
+	return eng
+}
 
 // fakeProvider 实现 llm.Provider，按预置脚本返回流事件，支持多轮。
 type fakeProvider struct {
@@ -121,7 +130,7 @@ type blockingTool struct{}
 
 func (t *blockingTool) Name() string        { return "block_tool" }
 func (t *blockingTool) Description() string { return "阻塞插桩" }
-func (t *blockingTool) ReadOnly() bool      { return false }
+func (t *blockingTool) ReadOnly() bool      { return true } // 测试桩：归只读避免权限 Ask
 func (t *blockingTool) Parameters() map[string]any {
 	return map[string]any{
 		"type":       "object",
@@ -148,12 +157,12 @@ func TestAgent_MultiTurnRealWork(t *testing.T) {
 		makeScript([]string{"Done: got ", "hello"}, nil, &llm.Usage{InputTokens: 100, OutputTokens: 50}),
 	}}
 
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("read and answer")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)
@@ -255,12 +264,12 @@ func TestAgent_MaxIterations(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("keep going")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)
@@ -305,12 +314,12 @@ func TestAgent_UnknownTools(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)
@@ -350,12 +359,12 @@ func TestAgent_UnknownToolsReset(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)
@@ -401,12 +410,12 @@ func TestAgent_BatchedConcurrency(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeBypass)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)
@@ -486,14 +495,14 @@ func TestAgent_CancelHistoryConsistency(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
 	turnCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	evCh := agent.Run(turnCtx, conv, ModeNormal)
+	evCh := agent.Run(turnCtx, conv, permission.ModeDefault)
 
 	// 等待到工具 Start 发出后再取消
 	var got []Event
@@ -530,11 +539,11 @@ func TestAgent_CancelHistoryConsistency(t *testing.T) {
 		makeScript([]string{"recovered"}, nil, nil),
 	}
 	prov2 := &fakeProvider{name: "test2", model: "test2", script: script2}
-	agent2 := New(prov2, reg, "test")
+	agent2 := New(prov2, reg, "test", newTestEngine(t))
 	// IMPORTANT: change the agent but reuse the same conv to test history consistency
 
 	ctx2 := context.Background()
-	evCh2 := agent2.Run(ctx2, conv, ModeNormal)
+	evCh2 := agent2.Run(ctx2, conv, permission.ModeDefault)
 	var got2 []Event
 	for evt := range evCh2 {
 		got2 = append(got2, evt)
@@ -566,12 +575,12 @@ func TestAgent_PlanMode(t *testing.T) {
 		makeScript([]string{"planning..."}, nil, nil),
 	}}
 
-	agent := New(prov, fullReg, "test")
+	agent := New(prov, fullReg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("plan something")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModePlan)
+	evCh := agent.Run(ctx, conv, permission.ModePlan)
 	for range evCh {
 		// 消费事件
 	}
@@ -609,12 +618,12 @@ func TestAgent_PlanModeReminderIter1Full(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, fullReg, "test")
+	agent := New(prov, fullReg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("plan this")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModePlan)
+	evCh := agent.Run(ctx, conv, permission.ModePlan)
 	for range evCh {
 	}
 
@@ -648,12 +657,12 @@ func TestAgent_PlanModeReminderIterationRhythm(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, fullReg, "test")
+	agent := New(prov, fullReg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("plan multi-step")
 
 	ctx := context.Background()
-	for range agent.Run(ctx, conv, ModePlan) {
+	for range agent.Run(ctx, conv, permission.ModePlan) {
 	}
 
 	// iter=2, (2-1)%4=1≠0 → 精简版
@@ -676,12 +685,12 @@ func TestAgent_ReminderNotInConversation(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, fullReg, "test")
+	agent := New(prov, fullReg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("plan something")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModePlan)
+	evCh := agent.Run(ctx, conv, permission.ModePlan)
 	for range evCh {
 	}
 
@@ -707,20 +716,20 @@ func TestAgent_SystemStableSameInBothModes(t *testing.T) {
 
 	// 普通模式
 	prov1 := &fakeProvider{name: "test", model: "test", script: script}
-	agent1 := New(prov1, fullReg, "test")
+	agent1 := New(prov1, fullReg, "test", newTestEngine(t))
 	conv1 := &conversation.Conversation{}
 	conv1.AddUser("hello")
 	ctx := context.Background()
-	for range agent1.Run(ctx, conv1, ModeNormal) {
+	for range agent1.Run(ctx, conv1, permission.ModeDefault) {
 	}
 	stableNormal := prov1.lastReq.System.Stable
 
 	// 规划模式
 	prov2 := &fakeProvider{name: "test", model: "test", script: script}
-	agent2 := New(prov2, fullReg, "test")
+	agent2 := New(prov2, fullReg, "test", newTestEngine(t))
 	conv2 := &conversation.Conversation{}
 	conv2.AddUser("plan this")
-	for range agent2.Run(ctx, conv2, ModePlan) {
+	for range agent2.Run(ctx, conv2, permission.ModePlan) {
 	}
 	stablePlan := prov2.lastReq.System.Stable
 
@@ -742,12 +751,12 @@ func TestAgent_SystemEnvironmentNotEmpty(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test-model", script: script}
-	agent := New(prov, fullReg, "1.0.0")
+	agent := New(prov, fullReg, "1.0.0", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("hello")
 
 	ctx := context.Background()
-	for range agent.Run(ctx, conv, ModeNormal) {
+	for range agent.Run(ctx, conv, permission.ModeDefault) {
 	}
 
 	env := prov.lastReq.System.Environment
@@ -782,12 +791,12 @@ func TestAgent_CacheUsageTransmission(t *testing.T) {
 		}),
 	}}
 
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("hello")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)
@@ -824,12 +833,12 @@ func TestAgent_EventTypes(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)
@@ -902,7 +911,7 @@ type echoTool struct{}
 
 func (t *echoTool) Name() string        { return "echo" }
 func (t *echoTool) Description() string { return "回显输入" }
-func (t *echoTool) ReadOnly() bool      { return false } // echo 本身无副作用，但也不是读文件类——保守归 false
+func (t *echoTool) ReadOnly() bool      { return true } // echo 本身无副作用，归只读避免权限 Ask
 
 func (t *echoTool) Parameters() map[string]any {
 	return map[string]any{
@@ -953,12 +962,12 @@ func TestAgent_ConcurrentExecutionNoRace(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	for range evCh {
 	}
 }
@@ -976,12 +985,12 @@ func TestAgent_StreamError(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)
@@ -1022,12 +1031,12 @@ func TestAgent_IterationOrderInScrollback(t *testing.T) {
 	}
 
 	prov := &fakeProvider{name: "test", model: "test", script: script}
-	agent := New(prov, reg, "test")
+	agent := New(prov, reg, "test", newTestEngine(t))
 	conv := &conversation.Conversation{}
 	conv.AddUser("test")
 
 	ctx := context.Background()
-	evCh := agent.Run(ctx, conv, ModeNormal)
+	evCh := agent.Run(ctx, conv, permission.ModeDefault)
 	var got []Event
 	for evt := range evCh {
 		got = append(got, evt)

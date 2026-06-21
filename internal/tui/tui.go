@@ -1,4 +1,4 @@
-// Package tui 是 bubbletea 应用程序，承载选择/对话/流式/错误的全部交互与渲染。
+// Package tui 是 bubbletea 应用程序，承载选择/对话/流式/待批准的交互与渲染。
 package tui
 
 import (
@@ -17,6 +17,7 @@ import (
 	"spacecode/internal/config"
 	"spacecode/internal/conversation"
 	"spacecode/internal/llm"
+	"spacecode/internal/permission"
 	"spacecode/internal/prompt"
 	"spacecode/internal/tool"
 )
@@ -28,6 +29,7 @@ const (
 	stateSelecting sessionState = iota // 多 provider 时的选择界面
 	stateIdle                          // 等待用户输入
 	stateStreaming                     // 等待/接收模型流（spinner+计时）
+	stateApproving                     // 人在回路待批准（三选一菜单）
 )
 
 // toolDisplay 表示当前执行中的工具信息，非空时渲染执行指示。
@@ -47,6 +49,7 @@ type Model struct {
 	providers []config.ProviderConfig
 	provider  llm.Provider
 	registry  *tool.Registry
+	engine    *permission.Engine // 权限引擎（五层防御）
 	conv      *conversation.Conversation
 
 	events     <-chan agent.Event // 当前 agent 事件 channel
@@ -60,18 +63,22 @@ type Model struct {
 	turnCancel context.CancelFunc // 本轮取消（不退出，回空闲）
 
 	// ch04 新增：Agent Loop 状态
-	mode     agent.Mode // 当前模式（ModeNormal / ModePlan），跨轮保持
-	iter     int        // 当前迭代轮次
-	usageIn  int64      // 会话累计输入 token
-	usageOut int64      // 会话累计输出 token
+	mode     permission.Mode // 当前权限模式，跨轮保持
+	iter     int             // 当前迭代轮次
+	usageIn  int64           // 会话累计输入 token
+	usageOut int64           // 会话累计输出 token
+
+	// ch06 新增：人在回路状态
+	pending       *agent.ApprovalRequest // 当前待批准请求（非空=正在等用户决策）
+	approveCursor int                    // 待批准菜单光标（0/1/2）
 
 	// 版本信息
 	version string
 	cwd     string
 }
 
-// New 创建一个新的 TUI Model。registry 提供工具注册中心（可为 nil，表示无工具能力）。
-func New(providers []config.ProviderConfig, version, cwd string, registry *tool.Registry) *Model {
+// New 创建一个新的 TUI Model。engine 提供权限引擎；registry 提供工具注册中心。
+func New(providers []config.ProviderConfig, version, cwd string, registry *tool.Registry, engine *permission.Engine) *Model {
 	// textarea 初始化：显式深色主题样式，确保在深色终端上清晰可见
 	ta := textarea.New()
 	ta.Prompt = "❯ "
@@ -111,7 +118,9 @@ func New(providers []config.ProviderConfig, version, cwd string, registry *tool.
 		renderer:  r,
 		providers: providers,
 		registry:  registry,
+		engine:    engine,
 		conv:      &conversation.Conversation{},
+		mode:      engine.StartMode(),
 		version:   version,
 		cwd:       cwd,
 	}
@@ -182,7 +191,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "ctrl+c":
-			if m.state == stateStreaming {
+			if m.state == stateStreaming || m.state == stateApproving {
+				// ch06: approving 态取消 → 先解 agent 阻塞再取消本轮
+				if m.state == stateApproving && m.pending != nil {
+					// 缓冲=1，不阻塞
+					select {
+					case m.pending.Respond <- permission.OutcomeDenyOnce:
+					default:
+					}
+				}
 				// 取消本轮，回空闲态，不退出程序
 				if m.turnCancel != nil {
 					m.turnCancel()
@@ -195,11 +212,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Sequence(tea.Println(""), tea.Quit)
 		case "esc":
-			if m.state == stateStreaming {
+			if m.state == stateStreaming || m.state == stateApproving {
+				if m.state == stateApproving && m.pending != nil {
+					select {
+					case m.pending.Respond <- permission.OutcomeDenyOnce:
+					default:
+					}
+				}
 				if m.turnCancel != nil {
 					m.turnCancel()
 				}
 				return m, waitForEvent(m.events)
+			}
+		case "shift+tab":
+			// 仅在空闲态循环切换权限模式（F7）
+			if m.state == stateIdle {
+				m.mode = nextMode(m.mode)
+				return m, tea.Println(noticeBlock("已切换到 " + modeLabel(m.mode) + " 模式"))
 			}
 		}
 	}
@@ -212,6 +241,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateIdle(msg)
 	case stateStreaming:
 		return m.updateStreaming(msg)
+	case stateApproving:
+		return m.updateApproving(msg)
 	}
 
 	return m, nil
@@ -228,6 +259,8 @@ func (m *Model) View() tea.View {
 		content = m.viewIdle()
 	case stateStreaming:
 		content = m.viewStreaming()
+	case stateApproving:
+		content = m.viewApproving()
 	}
 
 	v := tea.NewView(content)
@@ -276,14 +309,14 @@ func (m *Model) handleSubmit() (tea.Model, tea.Cmd) {
 
 	// 处理 /plan 命令：进入计划模式
 	if text == "/plan" {
-		m.mode = agent.ModePlan
+		m.mode = permission.ModePlan
 		m.textarea.Reset()
 		return m, tea.Println("── 已进入计划模式（仅只读工具）──")
 	}
 
-	// 处理 /do 命令：切回普通模式并立即按计划执行
+	// 处理 /do 命令：切回 default 模式并立即按计划执行
 	if text == "/do" {
-		m.mode = agent.ModeNormal
+		m.mode = permission.ModeDefault
 		m.conv.AddUser(prompt.ExecuteDirective)
 		m.textarea.Reset()
 		// 走与普通提交相同的流程
@@ -307,7 +340,7 @@ func (m *Model) startTurn(userBlock string) tea.Cmd {
 	m.turnCancel = turnCancel
 
 	if m.registry != nil {
-		m.events = agent.New(m.provider, m.registry, m.version).Run(turnCtx, m.conv, m.mode)
+		m.events = agent.New(m.provider, m.registry, m.version, m.engine).Run(turnCtx, m.conv, m.mode)
 	} else {
 		// 无工具注册中心时，降级为纯文本流（兼容旧行为）
 		m.events = agentLegacyStream(turnCtx, m.provider, m.conv)
@@ -326,4 +359,32 @@ func (m *Model) startTurn(userBlock string) tea.Cmd {
 		waitForEvent(m.events),
 		m.spinner.Tick,
 	)
+}
+
+// nextMode 循环切换四档权限模式：default → acceptEdits → plan → bypassPermissions → default。
+func nextMode(m permission.Mode) permission.Mode {
+	return permission.Mode((int(m) + 1) % 4)
+}
+
+// modeLabel 返回模式中文展示标签。
+func modeLabel(m permission.Mode) string {
+	switch m {
+	case permission.ModeDefault:
+		return "DEFAULT"
+	case permission.ModeAcceptEdits:
+		return "ACCEPT EDITS"
+	case permission.ModePlan:
+		return "PLAN"
+	case permission.ModeBypass:
+		return "BYPASS"
+	default:
+		return "DEFAULT"
+	}
+}
+
+// noticeBlock 构造提示信息块。
+func noticeBlock(text string) string {
+	return lipgloss.NewStyle().
+		Foreground(lipgloss.Color("8")).
+		Render("  " + text)
 }

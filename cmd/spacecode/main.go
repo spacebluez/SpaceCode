@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"spacecode/internal/config"
+	"spacecode/internal/permission"
 	"spacecode/internal/tool"
 	"spacecode/internal/tui"
 )
@@ -30,8 +31,15 @@ func main() {
 	// 构造工具注册中心
 	reg := tool.NewDefaultRegistry()
 
-	// 启动 TUI
-	m := tui.New(cfg.Providers, version, cwd, reg)
+	// 构造权限引擎（项目根即 cwd）
+	eng, err := permission.NewEngine(cwd)
+	if err != nil {
+		// 权限引擎降级：仍可运行，但沙箱可能未完全解析
+		fmt.Fprintln(os.Stderr, "权限引擎降级:", err)
+	}
+
+	// 启动 TUI（注入权限引擎）
+	m := tui.New(cfg.Providers, version, cwd, reg, eng)
 	if err := m.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "运行错误: %v\n", err)
 		os.Exit(1)

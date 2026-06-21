@@ -1,5 +1,5 @@
 // Package agent 承载 ReAct 循环编排——多轮迭代直到自然完成 / 上限 / 取消 / 连续未知工具 / 出错。
-// 只依赖 llm、tool、conversation，不 import 具体 SDK，保持协议无关。
+// 只依赖 llm、tool、conversation、permission，不 import 具体 SDK，保持协议无关。
 package agent
 
 import (
@@ -11,6 +11,7 @@ import (
 
 	"spacecode/internal/conversation"
 	"spacecode/internal/llm"
+	"spacecode/internal/permission"
 	"spacecode/internal/prompt"
 	"spacecode/internal/tool"
 )
@@ -30,14 +31,6 @@ type Usage struct {
 	CacheWrite int64 // 缓存写入 token 数（Anthropic: cache_creation_input_tokens）
 	CacheRead  int64 // 缓存读取 token 数（Anthropic: cache_read_input_tokens）
 }
-
-// Mode 区分普通模式与计划模式。
-type Mode int
-
-const (
-	ModeNormal Mode = iota // 普通模式：全工具可用
-	ModePlan               // 计划模式：仅只读工具
-)
 
 // 迭代、停止常量（内置，不可配）。
 const (
@@ -63,31 +56,42 @@ type ToolEvent struct {
 	IsError bool   // PhaseEnd：是否错误
 }
 
-// Event 对外事件流元素，消费者据非零字段分派渲染。
-type Event struct {
-	Text   string     // 模型文本增量（preamble 或最终答复）
-	Tool   *ToolEvent // 工具调用开始/结束
-	Usage  *Usage     // 本轮 token 用量（每轮 stream 结束后一次）
-	Iter   int        // >0：进入第 Iter 轮迭代（进度提示）
-	Notice string     // 系统提示（停止原因等），仅用于 UI 展示，不入对话历史
-	Done   bool       // 本轮（整个 Loop）结束
-	Err    error      // 出错（不中断会话）
+// ApprovalRequest 人在回路待批准请求（F8）。
+// TUI 消费此事件后阻塞等待用户决策，通过 Respond 通道回传。
+type ApprovalRequest struct {
+	Name    string                  // 工具内部名（用于展示 ● name(args)）
+	Args    string                  // 参数预览
+	Reason  string                  // 触发 Ask 的原因（模式 + 类别）
+	Respond chan permission.Outcome // 缓冲=1：TUI 回传用户选择，agent 单次接收
 }
 
-// Agent 持有 provider 与注册中心，执行 ReAct 循环。
+// Event 对外事件流元素，消费者据非零字段分派渲染。
+type Event struct {
+	Text     string           // 模型文本增量（preamble 或最终答复）
+	Tool     *ToolEvent       // 工具调用开始/结束
+	Usage    *Usage           // 本轮 token 用量（每轮 stream 结束后一次）
+	Iter     int              // >0：进入第 Iter 轮迭代（进度提示）
+	Notice   string           // 系统提示（停止原因等），仅用于 UI 展示，不入对话历史
+	Done     bool             // 本轮（整个 Loop）结束
+	Err      error            // 出错（不中断会话）
+	Approval *ApprovalRequest // 非空：请求人在回路批准
+}
+
+// Agent 持有 provider、注册中心与权限引擎，执行 ReAct 循环。
 type Agent struct {
 	provider llm.Provider
 	registry *tool.Registry
-	version  string // 应用版本（供环境段）
+	version  string             // 应用版本（供环境段）
+	eng      *permission.Engine // 权限引擎（五层防御）
 }
 
 // New 创建一个 Agent。
-func New(p llm.Provider, r *tool.Registry, version string) *Agent {
-	return &Agent{provider: p, registry: r, version: version}
+func New(p llm.Provider, r *tool.Registry, version string, eng *permission.Engine) *Agent {
+	return &Agent{provider: p, registry: r, version: version, eng: eng}
 }
 
-// Run 执行 Agent 循环，返回事件 channel；mode 决定工具集与 remind 策略。
-func (a *Agent) Run(ctx context.Context, conv *conversation.Conversation, mode Mode) <-chan Event {
+// Run 执行 Agent 循环，返回事件 channel；mode 决定工具集、权限兜底与 remind 策略。
+func (a *Agent) Run(ctx context.Context, conv *conversation.Conversation, mode permission.Mode) <-chan Event {
 	ch := make(chan Event)
 
 	go func() {
@@ -100,9 +104,9 @@ func (a *Agent) Run(ctx context.Context, conv *conversation.Conversation, mode M
 		// 按 mode 取工具集
 		var defs []llm.ToolDefinition
 		switch mode {
-		case ModePlan:
+		case permission.ModePlan:
 			defs = a.registry.ReadOnlyDefinitions()
-		case ModeNormal:
+		default:
 			defs = a.registry.Definitions()
 		}
 
@@ -117,7 +121,7 @@ func (a *Agent) Run(ctx context.Context, conv *conversation.Conversation, mode M
 
 			// 计算本轮 reminder（仅规划模式注入）
 			reminder := ""
-			if mode == ModePlan {
+			if mode == permission.ModePlan {
 				full := iter == 1 || (iter-1)%planReminderInterval == 0
 				reminder = prompt.PlanReminder(full)
 			}
@@ -162,8 +166,8 @@ func (a *Agent) Run(ctx context.Context, conv *conversation.Conversation, mode M
 				unknownRun = 0
 			}
 
-			// 执行工具（保序分批并发，F5）
-			results, completed := executeBatched(ctx, a.registry, calls, ch)
+			// 执行工具（保序分批并发 + 权限检查，F5/F6）
+			results, completed := executeBatched(ctx, a.registry, a.eng, calls, mode, ch)
 			// 无条件回灌（含已取消占位，F6）
 			conv.AddToolResults(results)
 
@@ -240,13 +244,15 @@ func streamOnce(
 	return text, calls, usage, true
 }
 
-// executeBatched 保序分批并发执行工具调用（F5）。
-// 连续只读并发执行，有副作用串行执行，保持模型给出的相对顺序。
+// executeBatched 保序分批并发执行工具调用，接入权限判定（F5/F6）。
+// 连续只读并发执行（先做权限检查，只读永不 Ask），有副作用串行执行（含权限 Ask/Deny）。
 // completed=false 表示执行过程中 ctx 被取消。
 func executeBatched(
 	ctx context.Context,
 	reg *tool.Registry,
+	eng *permission.Engine,
 	calls []llm.ToolCall,
+	mode permission.Mode,
 	ch chan<- Event,
 ) (results []llm.ToolResult, completed bool) {
 	results = make([]llm.ToolResult, len(calls))
@@ -275,15 +281,26 @@ func executeBatched(
 				j++
 			}
 
-			// 并发执行 [i, j) 内的只读工具
-			// 先按序发送 Start 事件
+			// 对区间内每个工具做权限检查（只读永不 Ask）
+			for k := i; k < j; k++ {
+				d, reason := eng.Check(mode, calls[k], true)
+				if d == permission.Deny {
+					// 被拒：预置错误结果，不纳入并发
+					results[k] = llm.ToolResult{
+						ToolCallID: calls[k].ID,
+						Content:    reason,
+						IsError:    true,
+					}
+				}
+			}
+
+			// 按序发送 PhaseStart（含被拒项）
 			for k := i; k < j; k++ {
 				if !emit(ctx, ch, Event{Tool: &ToolEvent{
 					Name:  calls[k].Name,
 					Args:  argsPreview(calls[k].Input),
 					Phase: PhaseStart,
 				}}) {
-					// 给剩余未执行的填"已取消"
 					for m := k; m < len(calls); m++ {
 						if results[m].ToolCallID == "" {
 							results[m] = llm.ToolResult{
@@ -297,8 +314,13 @@ func executeBatched(
 				}
 			}
 
+			// 并发执行未被拒的只读工具
 			var wg sync.WaitGroup
 			for k := i; k < j; k++ {
+				if results[k].ToolCallID != "" {
+					// 已被 Deny 预置，跳过
+					continue
+				}
 				wg.Add(1)
 				go func(idx int, tc llm.ToolCall) {
 					defer wg.Done()
@@ -314,7 +336,7 @@ func executeBatched(
 			}
 			wg.Wait()
 
-			// 按原始顺序发送 End 事件
+			// 按原始顺序发送 PhaseEnd（含被拒项）
 			for k := i; k < j; k++ {
 				emit(ctx, ch, Event{Tool: &ToolEvent{
 					Name:    calls[k].Name,
@@ -327,8 +349,127 @@ func executeBatched(
 
 			i = j
 		} else {
-			// 有副作用工具：串行执行单个
+			// 有副作用工具：串行执行单个，含权限判定
 			tc := calls[i]
+
+			// 未知工具：跳过权限检查，直接标记为错误（无法执行）
+			if _, known := reg.Get(tc.Name); !known {
+				if !emit(ctx, ch, Event{Tool: &ToolEvent{
+					Name:  tc.Name,
+					Args:  argsPreview(tc.Input),
+					Phase: PhaseStart,
+				}}) {
+					for m := i; m < len(calls); m++ {
+						if results[m].ToolCallID == "" {
+							results[m] = llm.ToolResult{
+								ToolCallID: calls[m].ID,
+								Content:    noticeCancelled,
+								IsError:    true,
+							}
+						}
+					}
+					return results, false
+				}
+				results[i] = llm.ToolResult{
+					ToolCallID: tc.ID,
+					Content:    "未知工具: " + tc.Name,
+					IsError:    true,
+				}
+				emit(ctx, ch, Event{Tool: &ToolEvent{
+					Name:    tc.Name,
+					Args:    argsPreview(tc.Input),
+					Phase:   PhaseEnd,
+					Result:  "未知工具: " + tc.Name,
+					IsError: true,
+				}})
+				i++
+				continue
+			}
+
+			// 权限判定（前四层）
+			d, reason := eng.Check(mode, tc, false)
+
+			switch d {
+			case permission.Deny:
+				// 被拒：直接构造错误结果，不执行
+				if !emit(ctx, ch, Event{Tool: &ToolEvent{
+					Name:  tc.Name,
+					Args:  argsPreview(tc.Input),
+					Phase: PhaseStart,
+				}}) {
+					for m := i; m < len(calls); m++ {
+						if results[m].ToolCallID == "" {
+							results[m] = llm.ToolResult{
+								ToolCallID: calls[m].ID,
+								Content:    noticeCancelled,
+								IsError:    true,
+							}
+						}
+					}
+					return results, false
+				}
+				results[i] = llm.ToolResult{
+					ToolCallID: tc.ID,
+					Content:    reason,
+					IsError:    true,
+				}
+				emit(ctx, ch, Event{Tool: &ToolEvent{
+					Name:    tc.Name,
+					Args:    argsPreview(tc.Input),
+					Phase:   PhaseEnd,
+					Result:  reason,
+					IsError: true,
+				}})
+				i++
+				continue
+
+			case permission.Ask:
+				// 人在回路（第五层）
+				o, ok := requestApproval(ctx, tc, reason, ch)
+				if !ok {
+					// ctx 取消：收尾
+					for m := i; m < len(calls); m++ {
+						if results[m].ToolCallID == "" {
+							results[m] = llm.ToolResult{
+								ToolCallID: calls[m].ID,
+								Content:    noticeCancelled,
+								IsError:    true,
+							}
+						}
+					}
+					return results, false
+				}
+
+				switch o {
+				case permission.OutcomeDenyOnce:
+					// 拒绝本次 → Deny 回灌
+					results[i] = llm.ToolResult{
+						ToolCallID: tc.ID,
+						Content:    "用户拒绝了该操作",
+						IsError:    true,
+					}
+					emit(ctx, ch, Event{Tool: &ToolEvent{
+						Name:    tc.Name,
+						Args:    argsPreview(tc.Input),
+						Phase:   PhaseEnd,
+						Result:  "用户拒绝了该操作",
+						IsError: true,
+					}})
+					i++
+					continue
+
+				case permission.OutcomeAllowForever:
+					// 永久放行：写本地配置（err 仅记不阻断）
+					if err := eng.PersistLocalAllow(tc); err != nil {
+						// 持久化失败仅记录，不影响执行
+						emit(ctx, ch, Event{Notice: "（写入本地配置失败: " + err.Error() + "）"})
+					}
+					fallthrough // 执行工具
+
+				case permission.OutcomeAllowOnce:
+					// 允许本次：执行
+				}
+			}
 
 			// 发送 Start 事件
 			if !emit(ctx, ch, Event{Tool: &ToolEvent{
@@ -336,7 +477,6 @@ func executeBatched(
 				Args:  argsPreview(tc.Input),
 				Phase: PhaseStart,
 			}}) {
-				// 给剩余未执行的填"已取消"
 				for m := i; m < len(calls); m++ {
 					if results[m].ToolCallID == "" {
 						results[m] = llm.ToolResult{
@@ -373,6 +513,28 @@ func executeBatched(
 	}
 
 	return results, true
+}
+
+// requestApproval 发出人在回路待批准请求，阻塞等待用户决策。
+// 返回 (Outcome, true) 或 ctx 取消时的 (0, false)。
+func requestApproval(ctx context.Context, call llm.ToolCall, reason string, ch chan<- Event) (permission.Outcome, bool) {
+	respond := make(chan permission.Outcome, 1)
+
+	if !emit(ctx, ch, Event{Approval: &ApprovalRequest{
+		Name:    call.Name,
+		Args:    argsPreview(call.Input),
+		Reason:  reason,
+		Respond: respond,
+	}}) {
+		return 0, false
+	}
+
+	select {
+	case o := <-respond:
+		return o, true
+	case <-ctx.Done():
+		return 0, false
+	}
 }
 
 // allUnknown 判定 calls 中的工具是否全部未注册。全部未注册返回 true，否则 false。

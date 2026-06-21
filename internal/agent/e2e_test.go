@@ -8,6 +8,7 @@ import (
 	"spacecode/internal/config"
 	"spacecode/internal/conversation"
 	"spacecode/internal/llm"
+	"spacecode/internal/permission"
 	"spacecode/internal/tool"
 )
 
@@ -81,14 +82,15 @@ func TestE2EAgentFullLoop(t *testing.T) {
 	}
 
 	reg := tool.NewDefaultRegistry()
-	agent := New(prov, reg, "test")
+	eng, _ := permission.NewEngine(t.TempDir())
+	agent := New(prov, reg, "test", eng)
 	conv := &conversation.Conversation{}
 	conv.AddUser("请用 read_file 工具读取 docs/tool_doc/spec.md 的前3行，然后告诉我文件标题是什么。")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	events := agent.Run(ctx, conv, ModeNormal)
+	events := agent.Run(ctx, conv, permission.ModeDefault)
 
 	eventCount := 0
 	hasTool := false

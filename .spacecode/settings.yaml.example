@@ -1,0 +1,33 @@
+# SpaceCode 权限配置示例
+# 三层优先级：本地 > 项目 > 用户（越靠近会话越优先）
+# 同层内 deny 优先于 allow
+#
+# 文件位置：
+#   用户级：~/.spacecode/settings.yaml
+#   项目级：<项目根>/.spacecode/settings.yaml（可提交到 git）
+#   本地级：<项目根>/.spacecode/settings.local.yaml（gitignore，不提交）
+
+# 默认权限模式（可选，未配置则为 default）
+# default: 只读自动放行，文件写入和命令执行需确认
+# acceptEdits: 文件写入自动放行，命令执行需确认
+# plan: 仅只读工具可见（计划模式）
+# bypassPermissions: 全部自动放行（黑名单和沙箱除外）
+defaultMode: default
+
+permissions:
+  allow:
+    # 放行所有 git 子命令
+    - "Bash(git *)"
+    # 放行 go test
+    - "Bash(go test ./...)"
+    # 放行 src 目录下所有文件写入
+    # - "Write(src/**)"
+
+  deny:
+    # 禁止所有 rm 命令
+    - "Bash(rm *)"
+    # 禁止读取 .env 文件
+    - "Read(.env)"
+    - "Write(.env)"
+    # 禁止编辑配置文件
+    # - "Edit(config.yaml)"

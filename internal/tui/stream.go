@@ -13,6 +13,7 @@ import (
 	"spacecode/internal/agent"
 	"spacecode/internal/conversation"
 	"spacecode/internal/llm"
+	"spacecode/internal/permission"
 )
 
 // streamMsg 将 agent.Event 包装为 bubbletea 消息。
@@ -47,6 +48,15 @@ func (m *Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 				tea.Println(errBlock),
 				tea.Println(""),
 			)
+		}
+
+		// Approval：人在回路待批准（ch06 F8）
+		if msg.Approval != nil {
+			m.pending = msg.Approval
+			m.approveCursor = 0 // 默认高亮"允许本次"
+			m.state = stateApproving
+			// 不调用 waitForEvent —— agent 正阻塞等回传
+			return m, nil
 		}
 
 		// Tool 事件
@@ -108,6 +118,78 @@ func (m *Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+// updateApproving 处理人在回路待批准状态的 Update（F8）。
+func (m *Model) updateApproving(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyPressMsg:
+		switch msg.String() {
+		case "up", "k":
+			if m.approveCursor > 0 {
+				m.approveCursor--
+			}
+			return m, nil
+		case "down", "j":
+			if m.approveCursor < 2 {
+				m.approveCursor++
+			}
+			return m, nil
+		case "enter", " ":
+			// 提交当前光标项
+			return m.commitApproval(outcomeForIndex(m.approveCursor))
+		case "1":
+			return m.commitApproval(outcomeForIndex(0))
+		case "2":
+			return m.commitApproval(outcomeForIndex(1))
+		case "3":
+			return m.commitApproval(outcomeForIndex(2))
+		case "y":
+			// 便捷键：允许本次
+			return m.commitApproval(permission.OutcomeAllowOnce)
+		case "n", "d":
+			// 便捷键：拒绝本次
+			return m.commitApproval(permission.OutcomeDenyOnce)
+		}
+	}
+	return m, nil
+}
+
+// commitApproval 向 agent 回传用户决策，回到流式状态继续消费事件。
+func (m *Model) commitApproval(outcome permission.Outcome) (tea.Model, tea.Cmd) {
+	req := m.pending
+	m.pending = nil
+	m.state = stateStreaming
+
+	return m, tea.Batch(
+		sendOutcome(req, outcome),
+		waitForEvent(m.events),
+	)
+}
+
+// sendOutcome 把用户决策送入 agent 的 Respond 通道（缓冲=1，不阻塞）。
+func sendOutcome(req *agent.ApprovalRequest, outcome permission.Outcome) tea.Cmd {
+	return func() tea.Msg {
+		select {
+		case req.Respond <- outcome:
+		default:
+		}
+		return nil
+	}
+}
+
+// outcomeForIndex 将光标索引映射为 Outcome：0=AllowOnce, 1=AllowForever, 2=DenyOnce。
+func outcomeForIndex(idx int) permission.Outcome {
+	switch idx {
+	case 0:
+		return permission.OutcomeAllowOnce
+	case 1:
+		return permission.OutcomeAllowForever
+	case 2:
+		return permission.OutcomeDenyOnce
+	default:
+		return permission.OutcomeAllowOnce
+	}
 }
 
 // handleToolEvent 处理工具开始/结束事件，支持并发批多个工具行。
@@ -203,12 +285,7 @@ func splitLinesForUI(s string, maxLines int) []string {
 		return []string{""}
 	}
 	lines := make([]string, 0)
-	for _, ch := range s {
-		if ch == '\n' {
-			lines = append(lines, "")
-		}
-	}
-	// 简化版：用 rune 扫描
+	// 用 rune 扫描
 	start := 0
 	for i, ch := range s {
 		if ch == '\n' {
@@ -274,6 +351,74 @@ func (m *Model) viewStreaming() string {
 	)
 }
 
+// viewApproving 渲染人在回路待批准态（F8）。
+func (m *Model) viewApproving() string {
+	if m.pending == nil {
+		return ""
+	}
+
+	block := approvalBlock(m.pending, m.approveCursor)
+	statusBar := renderStatusBar(m.provider, m.mode, m.usageIn, m.usageOut, m.width)
+
+	return lipgloss.JoinVertical(
+		lipgloss.Top,
+		block,
+		"",
+		statusBar,
+	)
+}
+
+// approvalBlock 渲染多行待批准块（三选一菜单 + 光标高亮）。
+func approvalBlock(req *agent.ApprovalRequest, cursor int) string {
+	// 工具名行
+	dot := lipgloss.NewStyle().Foreground(lipgloss.Color("6")).Bold(true).Render("●")
+	nameStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Bold(true).Render(req.Name)
+	title := fmt.Sprintf(" %s %s", dot, nameStyle)
+
+	// 参数预览（缩进）
+	argsLine := ""
+	if req.Args != "" {
+		argsLine = "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Render(req.Args)
+	}
+
+	// 触发原因（灰色）
+	reasonLine := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("  " + req.Reason)
+
+	// 提示
+	promptLine := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Render("  是否继续?")
+
+	// 三行菜单
+	options := []string{
+		"1. 允许本次",
+		"2. 永久允许（写入本地配置）",
+		"3. 拒绝本次",
+	}
+
+	var menuLines []string
+	for i, opt := range options {
+		prefix := "   "
+		style := lipgloss.NewStyle().Foreground(lipgloss.Color("15"))
+		if i == cursor {
+			prefix = " > "
+			style = style.Bold(true).Background(lipgloss.Color("4")).Foreground(lipgloss.Color("15"))
+		}
+		menuLines = append(menuLines, style.Render(prefix+opt))
+	}
+
+	// 底部操作提示
+	footer := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("  ↑↓ 选择 · 回车确认 · 数字键 1/2/3 直选 · Esc 取消")
+
+	parts := []string{title}
+	if argsLine != "" {
+		parts = append(parts, argsLine)
+	}
+	parts = append(parts, reasonLine, promptLine)
+	parts = append(parts, menuLines...)
+	parts = append(parts, footer)
+
+	return lipgloss.JoinVertical(lipgloss.Top, parts...)
+}
+
 // agentLegacyStream 当 registry 为空时，回退为纯文本流，包装为 agent.Event。
 func agentLegacyStream(ctx context.Context, prov llm.Provider, conv *conversation.Conversation) <-chan agent.Event {
 	ch := make(chan agent.Event)
@@ -300,15 +445,29 @@ func agentLegacyStream(ctx context.Context, prov llm.Provider, conv *conversatio
 	return ch
 }
 
-// renderStatusBar 渲染底部状态栏：左 provider 名（+ 模式标记），右 model 名 + 累计用量。
-func renderStatusBar(p llm.Provider, mode agent.Mode, usageIn, usageOut int64, width int) string {
+// renderStatusBar 渲染底部状态栏：左 权限模式，右 model 名 + 累计用量（F7）。
+func renderStatusBar(p llm.Provider, mode permission.Mode, usageIn, usageOut int64, width int) string {
 	if p == nil {
 		return ""
 	}
 
-	// 左侧：provider 名 + 模式标记
-	left := p.Name()
-	if mode == agent.ModePlan {
+	// 左侧：常驻显示当前权限模式（取代 provider 名）
+	label := modeLabel(mode)
+	modeStyle := lipgloss.NewStyle().Bold(true)
+	switch mode {
+	case permission.ModeDefault:
+		modeStyle = modeStyle.Foreground(lipgloss.Color("8")) // 灰色
+	case permission.ModeAcceptEdits:
+		modeStyle = modeStyle.Foreground(lipgloss.Color("10")) // 绿色
+	case permission.ModePlan:
+		modeStyle = modeStyle.Foreground(lipgloss.Color("3")) // 黄色
+	case permission.ModeBypass:
+		modeStyle = modeStyle.Foreground(lipgloss.Color("1")) // 红色
+	}
+	left := modeStyle.Render(label)
+
+	// plan 模式下额外显示黄色 PLAN 徽标
+	if mode == permission.ModePlan {
 		planBadge := lipgloss.NewStyle().
 			Background(lipgloss.Color("3")). // 黄色背景
 			Foreground(lipgloss.Color("0")). // 黑色文字
