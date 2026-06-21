@@ -3,3 +3,6 @@
 
 # 本地权限配置（含会话永久放行规则，勿提交）
 .spacecode/settings.local.yaml
+
+# 编译产物
+spacecode
